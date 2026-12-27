@@ -192,6 +192,7 @@ class Scan(unittest.TestCase):
             "open Nat in\nset_option maxRecDepth 100 in\n#eval 1\n": "#eval", "namespace A\nsection\n#eval 1\nend\nend A\n": "#eval",
             "import Lean\nopen Lean Elab Tactic in\n@[tactic Lean.Parser.Tactic.omega] def x : Tactic := fun _ => pure ()\n": "@[tactic]",
             'notation "zz" => $(dbg_trace "code"; ⟨.node .none `num #[.atom .none "5"]⟩)\n': "$(...)",
+            '/-- A. -/ @[inherit_doc Nat] macro "zz" : term => `(1)\n': "macro",
             "#exit\n": "#exit", "def x : «IO» Unit := pure ()\n": "IO",
         }.items():
             with self.subTest(source):
@@ -216,6 +217,15 @@ class Scan(unittest.TestCase):
             with self.subTest(name):
                 found = self.scan("def w {α : Type} (_ : α) : Nat := 0\n" + source + GOAL)
                 self.assertTrue({"#eval", "syntax of its own"} & set(found), found)
+
+    @unittest.skipUnless(MATHLIB, "needs Mathlib")
+    def test_ordinary_mathlib_files(self):
+        sources = {p.stem: p.read_text() for p in PROBLEMS.glob("mathlib*.lean")}
+        sources["congr"] = ("import Mathlib.Tactic.Ring\nimport Mathlib.Tactic.TermCongr\n"
+                            "theorem a (f : ℕ → ℕ) (h : f = id) : f 1 = id 1 := congr($h 1)\nlemma b : 1 = 1 := rfl\n" + GOAL)
+        for name, source in sources.items():
+            with self.subTest(name):
+                self.assertEqual(self.scan(source, MATHLIB), [])
 
     @unittest.skipUnless(MATHLIB, "needs Mathlib")
     def test_notation3_cannot_run_code_in_the_scan(self):

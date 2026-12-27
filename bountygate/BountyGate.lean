@@ -626,7 +626,8 @@ def plainAttributes : List String := [
   "simp", "ext", "instance", "reducible", "irreducible", "semireducible", "inline", "always_inline", "noinline",
   "specialize", "class", "default_instance", "elab_as_elim", "refl", "symm", "trans", "congr", "coe", "norm_cast",
   "push_cast", "simps", "simps!", "to_additive", "to_dual", "deprecated", "nolint", "match_pattern", "grind", "gcongr",
-  "mono", "expose", "mk_iff", "instance_reducible", "induction_eliminator", "cases_eliminator"]
+  "mono", "expose", "mk_iff", "instance_reducible", "induction_eliminator", "cases_eliminator",
+  "inherit_doc", "macro_inline", "push", "parity_simps", "mfld_simps"]
 
 /-- Keywords that run code from inside a term or a proof, or that replace a definition's code. -/
 def activeKeywords : List String := ["by_elab", "run_tac", "eval%", "include_str", "unsafe", "tactic"]
@@ -634,18 +635,20 @@ def activeKeywords : List String := ["by_elab", "run_tac", "eval%", "include_str
 /-- Code that reads or writes files, or that builds syntax, nearly always names one of these. -/
 def activeNames : List String := ["IO", "BaseIO", "EIO", "FS", "Lean", "Lake"]
 
-/-- `$(...)`. In a notation, Lean copies it into the macro that it generates, and so runs it. -/
+/-- `$(...)`. In a notation, Lean copies it into the macro that it generates, and so runs it.
+Elsewhere it is part of a quotation, or of a term like `congr($h x)`, and does nothing by itself. -/
 def isSplice (x : Syntax) : Bool :=
   match x.getKind with
   | .str _ s => s.startsWith "antiquot"
   | _ => false
 
-/-- The word that a command or an attribute starts with, after any docstring and modifiers. -/
+/-- The word that a command or an attribute starts with, after any docstring, attributes and modifiers. -/
 partial def firstWord? : Syntax → Option String
   | .atom _ w => some w.trimAscii.toString
   | .ident _ _ n _ => some (toString n)
   | .node _ k args =>
-    if k == ``Parser.Command.declModifiers || k == ``Parser.Command.docComment || k == ``Parser.Term.attrKind then none
+    if [``Parser.Command.declModifiers, ``Parser.Command.docComment, ``Parser.Term.attributes, ``Parser.Term.attrKind].contains k
+    then none
     else args.findSome? firstWord?
   | .missing => none
 
@@ -661,7 +664,7 @@ partial def activeParts (cmd : Syntax) : Array String := Id.run do
     if x.isOfKind ``Parser.Term.attrInstance then
       let name := firstWord x[1]
       unless plainAttributes.contains name do out := out.push s!"@[{name}]"
-    if isSplice x then out := out.push "$(...)"
+    if parsingSteps.definesNotation cmd && isSplice x then out := out.push "$(...)"
     match x with
     | .atom _ w => if activeKeywords.contains w.trimAscii.toString then out := out.push w.trimAscii.toString
     | .ident _ _ n _ =>
