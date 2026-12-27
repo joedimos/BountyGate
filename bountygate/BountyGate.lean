@@ -589,8 +589,10 @@ def notationCommands : List Name := [
 
 /-- What to carry out for `cmd`, so that the rest of the file is parsed as Lean will parse it.
 
-The scan never gets here with a command that contains active parts, because `notation3` elaborates
-its right-hand side and would run them. Declarations do not belong here for the same reason. The scan does not know the file's definitions, so `open A B` could stop at an `A` that comes from a
+The scan does not carry out a notation that contains active parts, because `notation3` elaborates
+its right-hand side and would run them. Declarations do not belong here for the same reason.
+
+The scan does not know the file's definitions, so `open A B` could stop at an `A` that comes from a
 `structure` and leave the notation of `B` inactive. That is why this opens them one at a time. -/
 partial def parsingSteps (cmd : Syntax) : List Syntax :=
   let openOne (ns : Syntax) : Syntax := Unhygienic.run `(command| open $(⟨ns⟩):ident)
@@ -655,9 +657,6 @@ partial def activeParts (cmd : Syntax) : Array String := Id.run do
   if cmd.isOfKind ``Parser.Command.in then
     out := out ++ activeParts cmd[0] ++ activeParts cmd[2]
   if cmd.isOfKind ``Parser.Command.moduleDoc then return out
-  if parsingSteps.definesNotation cmd then
-    if (parsingSteps cmd).isEmpty then out := out.push "syntax of its own"
-    if confusesText cmd then out := out.push "a notation that contains a quote or a comment sign"
   for x in cmd.topDown do
     if x.isOfKind ``Parser.Term.attrInstance then
       let name := firstWord x[1]
@@ -686,11 +685,13 @@ partial def scan (path : String) : IO (Array String) := do
     -- What cannot be parsed uses syntax that the file defines, so nothing after it can be trusted either.
     if errors.hasErrors then return out.push "syntax of its own"
     let active := activeParts cmd
-    let out := out ++ active
+    let mut out := out ++ active
     if Parser.isTerminalCommand cmd then return out
     let steps := parsingSteps cmd
-    -- Carrying this command out could run code here, and without it the rest cannot be read. One finding is enough.
-    if !active.isEmpty && !steps.isEmpty then return out
+    if parsingSteps.definesNotation cmd then
+      if confusesText cmd then out := out.push "a notation that contains a quote or a comment sign"
+      -- Carrying out an active one could run its code here, and the rest cannot be read without it.
+      if steps.isEmpty || !active.isEmpty then return out.push "syntax of its own"
     let mut state := state
     for step in steps do
       if let .ok (_, after) ← ((Command.elabCommand step).run ctx |>.run state).toIO' then state := after
