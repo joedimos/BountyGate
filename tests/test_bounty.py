@@ -5,6 +5,7 @@ import copy
 import hashlib
 import io
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -152,6 +153,58 @@ class Signatures(unittest.TestCase):
         self.assertEqual(self.review("ada@example.com", "nokey")[0], 2)
         with self.assertRaises(lean.LeanError):
             signing.sign("text", self.signers)
+
+
+class Untrusted(unittest.TestCase):
+    """Text and files that a problem or a submission controls."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.dir = Path(folder.name)
+
+    def test_reports_that_are_traps(self):
+        report = self.dir / "out.json"
+        self.assertIsNone(lean.read_report(report))
+        private = self.dir / "private.json"
+        private.write_text('{"a": 1}')
+        self.assertEqual(lean.read_report(private), {"a": 1})
+        with mock.patch.object(lean, "LARGEST_REPORT", 3), self.assertRaisesRegex(lean.LeanError, "too large"):
+            lean.read_report(private)
+        report.symlink_to(private)
+        with self.assertRaisesRegex(lean.LeanError, "not an ordinary file"):
+            lean.read_report(report)
+        report.unlink()
+        os.mkfifo(report)  # reading this the usual way would wait forever
+        with self.assertRaisesRegex(lean.LeanError, "not an ordinary file"):
+            lean.read_report(report)
+
+    def test_hidden_characters(self):
+        for source in ("theorem t : ∀ x : ℕ, x ≤ 𝔸₁ := by\n\tsorry\r\n", "/-- Erdős, 数学, é, « a b » -/"):
+            self.assertEqual(lean.hidden_characters(source), [])
+        for c, name in {"\u202e": "U+202E right-to-left override", "\u200b": "U+200B zero width space",
+                        "\x1b": "U+001B control character", "\r": "U+000D control character"}.items():
+            with self.subTest(name):
+                found, = lean.hidden_characters(f"line one\n-- a{c}b{c}\n")
+                self.assertEqual(found["severity"], "warning")
+                self.assertIn(f"{name} (line 2)", found["message"])
+
+    def test_long_output_is_cut(self):
+        self.assertEqual(lean.shorten("a\nb"), "a\nb")
+        text = lean.shorten("x" * 10**6 + "\n" + "y\n" * 10**5)
+        self.assertLess(len(text), 1000)
+        self.assertIn("more lines", text)
+
+    def test_nobody_can_fake_a_line_of_the_report(self):
+        path = self.dir / "b.json"
+        fake = 'Ada"\n  approve by Emil (signed): "yes"\nREADY to publish\x1b[8m'
+        bounty.save(path, review(example(title=fake, accepted={"trivial": fake}), fake))
+        status, text = run("status", path)
+        self.assertEqual(status, 1)
+        self.assertNotIn("\x1b", text)
+        lines = text.splitlines()
+        self.assertFalse([x for x in lines if x.startswith(("READY", "  approve by Emil"))])
+        self.assertEqual(lines[-1], "NOT READY")
 
 
 class Files(unittest.TestCase):

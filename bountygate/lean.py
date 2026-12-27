@@ -7,8 +7,10 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
+import unicodedata
 import uuid
 from pathlib import Path
 
@@ -18,6 +20,7 @@ CHALLENGE = "BountyChallenge"
 STANDARD_AXIOMS = ["propext", "Quot.sound", "Classical.choice"]
 # The first version whose `lake comparator` can print the JSON report that `compare` reads.
 FIRST_JUDGE = (4, 37)
+LARGEST_REPORT = 64 * 2**20
 
 
 class LeanError(Exception):
@@ -150,6 +153,48 @@ def sandbox(writable: Path, readable=()):
     return prefix if ok.returncode == 0 else []
 
 
+def read_report(path: Path):
+    """Read the JSON that a sandboxed step wrote, or return None if there is none.
+
+    Code in the sandbox can leave a trap instead: a link to a file that only we can read,
+    a pipe that never says anything, or more data than fits in memory."""
+    try:
+        f = open(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb")
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        raise LeanError(f"the report is not an ordinary file: {e.strerror}")
+    with f:
+        info = os.fstat(f.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > LARGEST_REPORT:
+            raise LeanError("the report is not an ordinary file, or far too large")
+        return json.loads(f.read(LARGEST_REPORT).decode("utf-8"))
+
+
+def shorten(text: str, lines=100, width=500) -> str:
+    """A submission decides what its own error messages say, and how much."""
+    every = text.splitlines()
+    out = [x if len(x) <= width else x[:width] + "…" for x in every[:lines]]
+    return "\n".join(out + ([f"… and {len(every) - lines} more lines"] if len(every) > lines else []))
+
+
+def hidden_characters(source: str) -> list[dict]:
+    """Invisible characters can make the source look different to a reviewer than it does to Lean."""
+    found = {}
+    for number, line in enumerate(source.replace("\r\n", "\n").split("\n"), 1):
+        for c in line:
+            if c != "\t" and unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp"):
+                found.setdefault(c, number)
+    if not found:
+        return []
+    listed = [f"U+{ord(c):04X} {unicodedata.name(c, 'control character').lower()} (line {n})" for c, n in found.items()]
+    return [{
+        "code": "hidden-characters", "severity": "warning",
+        "message": "the source contains characters that do not show: " + ", ".join(listed),
+        "detail": "they can make text look different from what Lean reads, for example by reversing it, so remove them",
+    }]
+
+
 def runs_code(active) -> dict:
     return {
         "code": "runs-code", "severity": "warning",
@@ -185,11 +230,12 @@ def vet(source: str, theorem: str | None = None, project=None, budget=20000, tim
 
         def command(folder, text):
             """Run one of the engine's commands and return the JSON that it writes, or its error."""
-            driver, result = folder / "Driver.lean", folder / "out.json"
-            driver.write_text(text.format(out=f'"{result}"'), encoding="utf-8")
+            driver, out_file = folder / "Driver.lean", folder / "out.json"
+            driver.write_text(text.format(out=f'"{out_file}"'), encoding="utf-8")
             out, _ = lean(folder, driver, also=() if folder == scan else (build,))
-            if result.exists():
-                return json.loads(result.read_text(encoding="utf-8")), None
+            result = read_report(out_file)
+            if result is not None:
+                return result, None
             error = re.sub(r"^vet:\d+:\d+: error: ", "", out.stdout.replace(str(driver), "vet").strip())
             return None, error[-3000:] or f"Lean stopped with code {out.returncode} and wrote no report"
 
@@ -213,6 +259,7 @@ def vet(source: str, theorem: str | None = None, project=None, budget=20000, tim
             raise LeanError(error + (f"\n{runs_code(active)['message']}" if active else ""))
     if active:
         data["findings"].append(runs_code(active))
+    data["findings"] += hidden_characters(source)
     canonical = data.pop("canonical")
     data["fingerprint"] = "sha256:" + hashlib.sha256(canonical.encode()).hexdigest()
     data["environment"] = {"lean": tc.number, "packages": tc.packages()}
@@ -318,8 +365,11 @@ def compare(bounty: dict, solution: str, project=None, paranoid=False, no_sandbo
             cmd.append("--paranoid")
         if no_sandbox:
             cmd.append("--inadvisably-no-sandbox")
-        out = _run(cmd, cwd=folder, env=elan_env(bounty["environment"]["lean"]), timeout=timeout,
-                   stderr=subprocess.PIPE)
+        # The judge leaves its temporary files behind when it is stopped, so give it a place that goes away.
+        spare = Path(tmp) / "tmp"
+        spare.mkdir()
+        env = {**elan_env(bounty["environment"]["lean"]), "TMPDIR": str(spare)}
+        out = _run(cmd, cwd=folder, env=env, timeout=timeout, stderr=subprocess.PIPE)
     try:
         report = json.loads(out.stdout)
         if not isinstance(report, dict):
@@ -334,7 +384,7 @@ def compare(bounty: dict, solution: str, project=None, paranoid=False, no_sandbo
             continue
         for part in _results(node):
             if part.get("judgement") == "failure":
-                reasons.append({"step": step, "message": text, "detail": _flatten(part.get("output", {})).strip()})
+                reasons.append({"step": step, "message": text, "detail": shorten(_flatten(part.get("output", {})).strip())})
     # Both signals have to agree, so stray output alone can never look like a pass.
     accepted = report.get("judgement") == "accepted" and out.returncode == 0
     if not accepted and not reasons:

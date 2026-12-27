@@ -70,6 +70,7 @@ Only `trivial` and `known` can be accepted, with `--accept trivial="a warm-up fo
 | Code | Meaning |
 | --- | --- |
 | `runs-code` | the file contains `#eval`, a macro, an `initialize` or anything else that can run code, and code can forge a report |
+| `hidden-characters` | invisible characters, such as ones that reverse text, can show a reviewer something other than what Lean reads |
 | `no-witness` | nobody has shown that the hypotheses can hold together |
 | `unused-variable`, `ignored-argument` | often a typo or a missing hypothesis |
 | `placeholder-definition`, `opaque-definition` | a definition that says nothing |
@@ -119,7 +120,7 @@ It does not implement its own judge. It rebuilds the locked statement and hands 
 - **A clean report is not proof that the statement is right.** Automation misses subtle contradictions, and it cannot know what you intended. That is what the reviews are for.
 - **Lean files can run code while they compile, and that code can forge a report.** So `vet` first reads the file without running it and reports `runs-code` if it finds anything that could. Do not accept that warning for a file from someone you do not trust. The check errs on the side of reporting, but it is new, and nobody else has tried to break it yet. If strangers can post bounties, also run `vet` on your own server in a throwaway container.
 - **The sandbox needs `bubblewrap`.** With it, code in a file has no network, cannot see home directories, gets no environment variables beyond `PATH` and the locale, and can only write to a temporary folder. Without it, `vet` prints a warning and the code runs with your permissions.
-- **Memory and disk are not limited.** `--timeout` bounds the time. If strangers submit proofs, run `check` in a container or systemd scope with a memory limit. A submission that exceeds the limit is rejected, so leave honest ones enough room.
+- **Memory and disk are not limited.** `--timeout` bounds the time, and a submission that runs out of it exits with 2, not 1. If strangers submit proofs, run `check` in a container or systemd scope with a memory limit. A submission that exceeds the limit is rejected, so leave honest ones enough room.
 - **It does not handle money.** The reward is a label.
 
 ## Tests

@@ -19,46 +19,54 @@ MARK = {"blocker": "✗", "warning": "!", "info": "·"}
 
 
 def printable(text: str) -> str:
-    """Compiler output can quote a submission, which must not be able to redraw the terminal."""
+    """Without the characters that could redraw the terminal."""
     return "".join(c if c.isprintable() or c in "\n\t" else "\N{REPLACEMENT CHARACTER}" for c in text)
+
+
+def say(text="", file=None):
+    """Print something that may quote other people, whose words must not pass for ours.
+
+    Every line after the first is indented, so a line break in somebody's name cannot fake a verdict."""
+    body = text.lstrip("\n")
+    print(text[:len(text) - len(body)] + printable(body).replace("\n", "\n      "), file=file)
 
 
 def warn_if_open(r: dict):
     if not r["sandboxed"]:
-        print("warning: bubblewrap is missing or cannot start, so the code in this file ran without a sandbox",
+        say("warning: bubblewrap is missing or cannot start, so the code in this file ran without a sandbox",
               file=sys.stderr)
 
 
 def show_axioms(bounty: dict):
     extra = [x for x in bounty["permitted_axioms"] if x not in lean.STANDARD_AXIOMS]
     if extra:
-        print("  ! proofs may assume these non-standard axioms: " + ", ".join(extra))
+        say("  ! proofs may assume these non-standard axioms: " + ", ".join(extra))
 
 
 def show_report(r: dict):
-    print(f"{r['theorem']} : {r['statement']}")
+    say(f"{r['theorem']} : {r['statement']}")
     if r["findings"] or r["hypotheses"]["status"] == "satisfiable":
-        print()
+        say()
     order = {"blocker": 0, "warning": 1, "info": 2}
     for f in sorted(r["findings"], key=lambda f: order[f["severity"]]):
-        print(f"  {MARK[f['severity']]} {f['code']}: {f['message']}")
+        say(f"  {MARK[f['severity']]} {f['code']}: {f['message']}")
         if f["detail"]:
-            print(f"      {f['detail']}")
+            say(f"      {f['detail']}")
     h = r["hypotheses"]
     if h["status"] == "satisfiable":
-        print(f"  ✓ the hypotheses can hold: {h['detail']}")
+        say(f"  ✓ the hypotheses can hold: {h['detail']}")
     if any(f["code"] == "custom-notation" for f in r["findings"]):
-        print(f"\n  raw form: {r['statement_raw']}")
+        say(f"\n  raw form: {r['statement_raw']}")
     if r["definitions"]:
-        print("\n  Definitions to review: " + ", ".join(d["name"] for d in r["definitions"]))
+        say("\n  Definitions to review: " + ", ".join(d["name"] for d in r["definitions"]))
     n = sum(f["severity"] == "blocker" for f in r["findings"])
     w = len({f["code"] for f in r["findings"] if f["severity"] == "warning"})
     if n:
-        print(f"\nBLOCKED: {count(n, 'problem')} to fix")
+        say(f"\nBLOCKED: {count(n, 'problem')} to fix")
     elif w:
-        print(f"\nNEEDS ANSWERS: {count(w, 'warning')} to fix or accept with a reason")
+        say(f"\nNEEDS ANSWERS: {count(w, 'warning')} to fix or accept with a reason")
     else:
-        print("\nCLEAN: no problems found by automation. People still need to confirm the meaning.")
+        say("\nCLEAN: no problems found by automation. People still need to confirm the meaning.")
 
 
 def parse_accept(items) -> dict:
@@ -118,13 +126,13 @@ def cmd_lock(a) -> int:
     open_items = content_problems(bounty)
     if open_items:
         show_report(r)
-        print("\nNot locked:")
+        say("\nNot locked:")
         for p in open_items:
-            print(f"  - {p}")
+            say(f"  - {p}")
         return 1
     save(a.output, bounty)
-    print(f"Locked {bounty['id']} in {a.output}. It needs {count(a.reviews, 'approving review')} before it goes live.")
-    print(f"  terms {terms(bounty)}")
+    say(f"Locked {bounty['id']} in {a.output}. It needs {count(a.reviews, 'approving review')} before it goes live.")
+    say(f"  terms {terms(bounty)}")
     show_axioms(bounty)
     return 0
 
@@ -153,17 +161,17 @@ def cmd_status(a) -> int:
         print(json.dumps({"bounty": b["id"], "theorem": b["theorem"], "fingerprint": b["fingerprint"], "terms": terms(b),
                           "ready": not todo, "problems": todo, "reviews_signed": bool(a.signers)}, indent=2, ensure_ascii=False))
         return 1 if todo else 0
-    print(f"{b['id']}  {b.get('title') or b['theorem']}")
-    print(f"  terms {terms(b)}")
+    say(f"{b['id']}  {b.get('title') or b['theorem']}")
+    say(f"  terms {terms(b)}")
     show_axioms(b)
     for code, reason in b["accepted"].items():
-        print(printable(f"  ! accepted {code}: \"{reason}\""))
+        say(f"  ! accepted {code}: \"{reason}\"")
     for r in b["reviews"]:
         signed = "" if not a.signers else " (signed)" if is_signed(r, a.signers) else " (NOT SIGNED)"
-        print(printable(f"  {r['verdict']} by {r['by']}{signed}: \"{r['reads_as']}\""))
+        say(f"  {r['verdict']} by {r['by']}{signed}: \"{r['reads_as']}\"")
     for p in todo:
-        print(f"  - {p}")
-    print("NOT READY" if todo else "READY to publish")
+        say(f"  - {p}")
+    say("NOT READY" if todo else "READY to publish")
     return 1 if todo else 0
 
 
@@ -196,16 +204,16 @@ def cmd_check(a) -> int:
     if a.json:
         print(json.dumps(r, indent=2, ensure_ascii=False))
     else:
-        print(("ACCEPTED" if r["accepted"] else "REJECTED") + f"  {b['id']}  {b['theorem']}")
+        say(("ACCEPTED" if r["accepted"] else "REJECTED") + f"  {b['id']}  {b['theorem']}")
         for x in r["reasons"]:
-            print(f"  ✗ {x['message']}")
-            for line in printable(x["detail"]).splitlines()[:8]:
-                print(f"      {line}")
+            say(f"  ✗ {x['message']}")
+            for line in x["detail"].splitlines()[:8]:
+                say(f"      {line}")
         show_axioms(b)
         if r["accepted"]:
-            print(f"  checked by: {', '.join(r['kernels'])}")
+            say(f"  checked by: {', '.join(r['kernels'])}")
         if not r["sandboxed"]:
-            print("  ! ran without a sandbox, so do not rely on this for a payout")
+            say("  ! ran without a sandbox, so do not rely on this for a payout")
     return 0 if r["accepted"] else 1
 
 
@@ -300,9 +308,9 @@ def main(argv=None) -> int:
     try:
         return a.fn(a)
     except (lean.LeanError, OSError, json.JSONDecodeError, UnicodeDecodeError) as e:
-        print(f"error: {printable(str(e))}", file=sys.stderr)
+        say(f"error: {e}", file=sys.stderr)
     except Exception:
         # Python would exit with 1 here, and 1 means "rejected".
         traceback.print_exc()
-        print("error: this is a bug in bountygate, not a verdict", file=sys.stderr)
+        say("error: this is a bug in bountygate, not a verdict", file=sys.stderr)
     return 2

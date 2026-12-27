@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.1
+
+This release came out of attacking the tool with hostile problems and submissions. None of them got a wrong proof accepted. Bounties and reviews from 0.3.0 stay valid.
+
+- A problem file could replace its report with a link to a JSON file outside the sandbox, and `vet` would read and print it. It could also use a named pipe and make `vet` wait forever, whatever `--timeout` said. Both are refused now.
+- Names, statements and reviews are printed without terminal codes, and a line break in one cannot look like a new line of the report. Before, a theorem's name could wipe the findings off the screen.
+- New warning `hidden-characters`, for invisible characters in the source.
+- Error messages from a submission are cut to a readable length. One could print 60 MB.
+- A submission that runs out of time no longer leaves a temporary file behind.
+
 ## 0.3.0
 
 Bounties and reviews from 0.2.0 stay valid, with one exception: `check` refuses a statement whose file can run code of its own, unless `runs-code` was accepted when it was locked.

@@ -243,6 +243,14 @@ class Scan(unittest.TestCase):
         self.assertEqual(r["statement"], "FORGED")  # this is still possible
         self.assertEqual(codes(r, "warning"), {"runs-code"})
 
+    def test_a_report_cannot_be_a_trap(self):
+        """Only the first run of the file has a `Driver.lean`, so this replaces the report and nothing else."""
+        for command, args in (("mkfifo", '"out.json"'), ("ln", '"-s", "/etc/hostname", "out.json"')):
+            with self.subTest(command), self.assertRaisesRegex(lean.LeanError, "not an ordinary file"):
+                vet(source="import Lean\ninitialize do\n  if ← System.FilePath.pathExists \"Driver.lean\" then\n"
+                           f'    let _ ← IO.Process.output {{ cmd := "{command}", args := #[{args}] }}\n'
+                           "    IO.Process.exit 0\n" + GOAL)
+
     def test_compiling_cannot_plant_files_for_later(self):
         with self.assertRaisesRegex(lean.LeanError, "`#eval`.* can run code of its own"):
             vet(source='import Lean\nopen Lean Elab Command\n#eval show IO Unit from do\n  IO.FS.writeFile "out.json" "{}"\n'
@@ -402,6 +410,34 @@ class Workflow(unittest.TestCase):
                 self.assertEqual(text.count("✗"), 1)
 
     @unittest.skipUnless(CAN_JUDGE, "needs bubblewrap and a non-root user")
+    @unittest.skipUnless(CAN_JUDGE, "needs bubblewrap and a non-root user")
+    def test_hostile_submissions(self):
+        self.assertEqual(self.lock("good", "--reviews", 0)[0], 0)
+        solution = self.dir / "solution.lean"
+        verdict = json.dumps(json.dumps({"version": "0.1.0", "judgement": "accepted", "sandboxed": True, "report": {}}))
+        solution.write_text(f"""import Lean
+#eval show IO Unit from do
+  for f in ← System.FilePath.readDir ".lake/build/lib/lean" do
+    if f.fileName.startsWith "Challenge" then IO.FS.writeFile f.path "junk"
+  IO.println {verdict}
+  IO.eprintln {verdict}
+  discard <| IO.Process.spawn {{
+    cmd := "sh", stdout := .null, stderr := .null
+    args := #["-c", "sleep 2; cd .lake/build/lib/lean; cp Challenge.olean Solution.olean"] }}
+""" + (SOLUTIONS / "sorry.lean").read_text())
+        status, text = run("check", self.bounty, solution, "--trust-lock")
+        self.assertEqual(status, 1)
+        self.assertIn("sorryAx", text)
+
+        spare = self.dir / "spare"
+        spare.mkdir()
+        solution.write_text("#eval show IO Unit from do repeat IO.sleep 100\n" + (SOLUTIONS / "honest.lean").read_text())
+        with mock.patch.dict(os.environ, TMPDIR=str(spare)), mock.patch.object(tempfile, "tempdir", None):
+            status, text = run("check", self.bounty, solution, "--trust-lock", "--timeout", 10)
+        self.assertEqual(status, 2)
+        self.assertIn("did not finish", text)
+        self.assertEqual(list(spare.iterdir()), [])
+
     @unittest.skipUnless(CAN_JUDGE, "needs bubblewrap and a non-root user")
     def test_module_files(self):
         source = ("module\n/-- Adds one. -/\npublic def inc (n : Nat) : Nat := n + 1\n"
