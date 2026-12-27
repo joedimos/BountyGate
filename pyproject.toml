@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bountygate"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Vet a Lean statement before anyone is paid to prove it"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -13,6 +13,13 @@ license-files = ["LICENSE"]
 
 [project.scripts]
 bountygate = "bountygate.cli:main"
+
+[project.urls]
+Repository = "https://github.com/joedimos/bountygate"
+Changelog = "https://github.com/joedimos/bountygate/blob/main/CHANGELOG.md"
+
+[tool.setuptools.dynamic]
+version = { attr = "bountygate.__version__" }
 
 [tool.setuptools]
 packages = ["bountygate"]

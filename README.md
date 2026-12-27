@@ -16,7 +16,7 @@ BLOCKED: 1 problem to fix
 
 ## Install
 
-You need Python 3.9+ and [Lean](https://lean-lang.org/install/). Judging proofs also needs Lean 4.35 or later, Linux and `bubblewrap`.
+You need Python 3.9+ and [Lean](https://lean-lang.org/install/) 4.35 or later. Judging proofs also needs Linux, `bubblewrap` and an ordinary (non-root) user.
 
 ```
 pip install .
@@ -38,9 +38,11 @@ bountygate review bounty.json --by Ada --approve --reads-as "If m and n are sums
 bountygate check bounty.json solution.lean
 ```
 
-For a statement that imports Mathlib, add `--project path/to/project`, where the project is already built. The bounty file records the exact version of every dependency.
+`vet` and `lock` pick the theorem whose proof is `sorry`. If there are several, name one: `bountygate vet problem.lean Namespace.name`.
 
-Exit codes: 0 for clean, ready or accepted; 1 for blocked, not ready or rejected; 2 for an error.
+For a statement that imports Mathlib, add `--project path/to/project`, where the project is already built. The bounty file records the exact version of every dependency. A bounty can import the project's dependencies, but not the project's own files, because a solver would not have them.
+
+Exit codes: 0 for clean, ready or accepted; 1 for blocked, not ready or rejected; 2 for an error, which is never a verdict on a proof.
 
 ## What `vet` looks for
 
@@ -54,6 +56,7 @@ Exit codes: 0 for clean, ready or accepted; 1 for blocked, not ready or rejected
 | `axiom-in-statement`, `extra-axiom` | the file assumes something it should not |
 | `unfinished-definition`, `unfinished-statement` | `sorry` is hiding in the statement |
 | `bad-witness` | the supplied example does not satisfy the hypotheses |
+| `unportable-name` | a `private` definition or an unnamed instance, which no submission can reproduce, so nobody could be paid |
 
 Only `trivial` and `known` can be accepted, with `--accept trivial="a warm-up for students"`.
 
@@ -77,14 +80,23 @@ To answer `no-witness`, add a theorem called `<name>.witness`. The report prints
 
 Its `fingerprint` is a hash of what the statement means to Lean, including the definitions it relies on. Reformatting, or renaming the theorem or a bound variable, leaves it unchanged. Changing a definition does not. That makes it usable for spotting duplicate bounties and for linking reuse of the same statement across projects.
 
+A review approves the `terms`: a hash of everything in the file except the title, the reward and the reviews. If the allowed axioms, the Lean version, a finding or the source changes, earlier approvals stop counting. A rejection stands until the same person approves.
+
+The file is not signed, so someone who can edit it can also edit the reviews. **When you publish a bounty, store its `terms` hash somewhere else**, and compare it with the one that `check --json` reports before you pay. `lock` and `status` print it too.
+
 ## How proofs are judged
 
-`check` does not implement its own judge. It rebuilds the locked statement and hands both files to `lake comparator`, the judge that ships with Lean. That confirms the submission proves the same statement, uses only allowed axioms and passes the kernel, inside a sandbox. `--paranoid` adds the independent kernels bundled with Lean.
+`check` first vets the locked statement again, with the version of Lean it was locked with, and refuses to go on if the statement no longer passes. It does not trust the findings in the file.
+
+It does not implement its own judge. It rebuilds the locked statement and hands both files to `lake comparator`, the judge that ships with Lean. That confirms the submission proves the same statement, uses only allowed axioms and passes the kernel, inside a sandbox. `--paranoid` adds the independent kernels bundled with Lean.
+
+`lock --axiom NAME` replaces the three standard axioms with your own list. `sorryAx` is always refused, and any other addition is shown by `status` and `check`.
 
 ## Limits
 
 - **A clean report is not proof that the statement is right.** Automation misses subtle contradictions, and it cannot know what you intended. That is what the reviews are for.
-- **`vet` guards against mistakes, not hostile authors.** Lean files can run code while they compile. The tool blocks network access and outside writes when `bubblewrap` is installed, but a determined author could still forge a report. If strangers can post bounties, run `vet` on your own server in a throwaway container.
+- **`vet` guards against mistakes, not hostile authors.** Lean files can run code while they compile. With `bubblewrap`, that code has no network, cannot see home directories, gets no environment variables beyond `PATH` and the locale, and can only write to a temporary folder. Without it, the tool prints a warning and the code runs with your permissions. Either way, a determined author could still forge a report. If strangers can post bounties, run `vet` on your own server in a throwaway container.
+- **Memory and disk are not limited.** `--timeout` bounds the time. If strangers submit proofs, also run `check` in a container or systemd scope with a memory limit.
 - **Reviews are not signed.** `--by` is only a name. A platform should fill it in from a logged-in account.
 - **It does not handle money.** The reward is a label.
 - **Files that use Lean's `module` keyword have not been tested.**
@@ -95,7 +107,7 @@ Its `fingerprint` is a hash of what the statement means to Lean, including the d
 python3 -m unittest discover tests
 ```
 
-Run them as an ordinary user, because the judge is not meant to run as root. Set `BOUNTYGATE_MATHLIB` to a built project that depends on Mathlib to include the Mathlib tests.
+`tests/test_bounty.py` covers the rules about the bounty file and needs no Lean. Run the rest as an ordinary user, because the judge is not meant to run as root and its tests are skipped there. On Ubuntu 24.04 and later, `bubblewrap` may need `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`. Set `BOUNTYGATE_MATHLIB` to a built project that depends on Mathlib to include the Mathlib tests.
 
 Tested on Lean 4.37.1 with Mathlib 4.37.1. The Mathlib tests ran against its core tactic modules, not the whole library, so expect `vet` to be slower with `import Mathlib`.
 

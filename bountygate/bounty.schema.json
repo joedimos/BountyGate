@@ -47,6 +47,8 @@
       "required": ["tool", "hypotheses", "findings"],
       "properties": {
         "tool": { "type": "string" },
+        "budget": { "type": "integer", "minimum": 1, "description": "Heartbeats (thousands) that each tactic was given" },
+        "sandboxed": { "type": "boolean" },
         "hypotheses": {
           "type": "object",
           "properties": { "status": { "enum": ["none", "satisfiable", "unknown", "contradictory"] }, "detail": { "type": "string" } }
@@ -70,6 +72,7 @@
         "required": ["by", "date", "fingerprint", "verdict", "reads_as"],
         "properties": {
           "by": { "type": "string" }, "date": { "type": "string", "format": "date" }, "fingerprint": { "type": "string" },
+          "terms": { "type": "string", "description": "Hash of the whole file except `title`, `reward` and `reviews`, as it was when the reviewer read it. A review without it, or with an old one, does not count." },
           "verdict": { "enum": ["approve", "reject"] },
           "reads_as": { "type": "string", "description": "What the Lean says, in the reviewer's own words" }
         }

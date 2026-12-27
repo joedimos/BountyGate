@@ -1,0 +1,140 @@
+"""The bounty file: loading, saving, and what has to be true before it can go live."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+from pathlib import Path
+
+from . import lean
+
+SCHEMA = "bountygate/1"
+SCHEMA_FILE = Path(__file__).resolve().parent / "bounty.schema.json"
+# A bounty for an easy theorem can be a deliberate choice. A false or vacuous one cannot.
+ACCEPTABLE_BLOCKERS = {"trivial", "known"}
+# These say what a bounty is called and what it is worth, not what has to be proved.
+LABELS = {"title", "reward"}
+
+KINDS = {"object": dict, "array": list, "string": str, "integer": int, "number": (int, float), "null": type(None), "boolean": bool}
+
+
+def count(n: int, thing: str) -> str:
+    return f"{n} {thing}" + ("" if n == 1 else "s")
+
+
+def validate(value, schema: dict, where: str):
+    """Check `value` against the part of JSON Schema that bounty.schema.json uses."""
+    def bad(what):
+        raise lean.LeanError(f"not a valid bounty file: {where} {what}")
+
+    kinds = schema.get("type", [])
+    kinds = [kinds] if isinstance(kinds, str) else kinds
+    if kinds and not any(isinstance(value, KINDS[k]) and (k == "boolean") == isinstance(value, bool) for k in kinds):
+        bad("should have type " + " or ".join(kinds))
+    if "const" in schema and value != schema["const"]:
+        bad(f"should be {schema['const']!r}")
+    if "enum" in schema and value not in schema["enum"]:
+        bad("should be one of " + ", ".join(schema["enum"]))
+    if isinstance(value, str):
+        if "pattern" in schema and not re.search(schema["pattern"], value):
+            bad("is malformed")
+        if len(value) < schema.get("minLength", 0):
+            bad("is empty")
+    if isinstance(value, (int, float)) and value < schema.get("minimum", value):
+        bad(f"should be at least {schema['minimum']}")
+    if isinstance(value, list):
+        for i, item in enumerate(value):
+            validate(item, schema.get("items", {}), f"{where}[{i}]")
+    if isinstance(value, dict):
+        for key in schema.get("required", []):
+            if key not in value:
+                bad(f"has no `{key}`")
+        for key, item in value.items():
+            rule = schema.get("properties", {}).get(key, schema.get("additionalProperties", {}))
+            validate(item, rule, f"{where}.{key}")
+
+
+def _no_nan(text):
+    raise lean.LeanError(f"not a valid bounty file: {text} is not a JSON number")
+
+
+def load(path) -> dict:
+    data = json.loads(Path(path).read_text(encoding="utf-8"), parse_constant=_no_nan)
+    validate(data, json.loads(SCHEMA_FILE.read_text(encoding="utf-8")), "the file")
+    return data
+
+
+def save(path, data: dict):
+    """Replace the file in one step, so a crash cannot leave half a bounty behind."""
+    path = Path(path).resolve()
+    part = path.with_name(f".{path.name}.{os.getpid()}")
+    try:
+        part.write_text(json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
+        if path.exists():
+            shutil.copymode(path, part)
+        os.replace(part, path)
+    finally:
+        part.unlink(missing_ok=True)
+
+
+def terms(bounty: dict) -> str:
+    """Hash of everything that decides what must be proved and how it is judged.
+
+    The fingerprint covers the statement alone. This also covers the allowed axioms, the Lean
+    version, the findings and the reasons for accepting them. Reviews approve this hash."""
+    frozen = {k: v for k, v in bounty.items() if k not in LABELS | {"reviews"}}
+    text = json.dumps(frozen, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return "sha256:" + hashlib.sha256(text.encode()).hexdigest()
+
+
+def is_hard_blocker(finding: dict) -> bool:
+    return finding["severity"] == "blocker" and finding["code"] not in ACCEPTABLE_BLOCKERS
+
+
+def content_problems(bounty: dict) -> list[str]:
+    """What is wrong with the bounty itself, leaving reviews aside."""
+    out = []
+    accepted = bounty["accepted"]
+    for f in bounty["vet"]["findings"]:
+        if is_hard_blocker(f) or (f["severity"] == "blocker" and f["code"] not in accepted):
+            out.append(f"{f['code']}: {f['message']}")
+        if f["severity"] == "warning" and f["code"] not in accepted:
+            line = f"{f['code']} has no answer"
+            if line not in out:
+                out.append(line)
+    if hashlib.sha256(bounty["source"].encode()).hexdigest() != bounty["source_sha256"]:
+        out.append("the Lean source was changed after locking")
+    if bounty["id"] != "bg-" + bounty["fingerprint"].split(":")[1][:12]:
+        out.append("the id does not belong to this fingerprint")
+    try:
+        lean.check_axioms(bounty["permitted_axioms"])
+    except lean.LeanError as e:
+        out.append(str(e))
+    return out
+
+
+def problems(bounty: dict) -> list[str]:
+    """Why this bounty is not ready to publish. An empty list means it is."""
+    out = content_problems(bounty)
+    now = terms(bounty)
+    latest, stale = {}, 0
+    for r in bounty["reviews"]:
+        # An approval lapses when anything changes. A rejection of this statement stands until its author approves.
+        if r.get("terms") == now or (r["verdict"] == "reject" and r["fingerprint"] == bounty["fingerprint"]):
+            latest[" ".join(r["by"].split()).casefold()] = r
+        else:
+            stale += 1
+    rejected = [r["by"] for r in latest.values() if r["verdict"] == "reject"]
+    approved = [r for r in latest.values() if r["verdict"] == "approve"]
+    if rejected:
+        out.append("rejected by " + ", ".join(rejected))
+    missing = bounty["reviews_required"] - len(approved)
+    if missing > 0:
+        line = f"needs {count(missing, 'more approving review')}"
+        if stale:
+            line += f" (not counting {count(stale, 'review')} of different terms)"
+        out.append(line)
+    return out

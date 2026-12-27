@@ -1,18 +1,21 @@
 """Run with: python3 -m unittest discover tests
 
 Needs `lean` and `lake` on PATH. The judging tests also need bubblewrap and an
-ordinary (non-root) user, and are skipped without them.
+ordinary (non-root) user, and are skipped without them. test_bounty.py needs neither.
 """
 
 import contextlib
+import hashlib
 import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
@@ -20,7 +23,11 @@ sys.path.insert(0, str(HERE.parent))
 from bountygate import cli, lean  # noqa: E402
 
 PROBLEMS, SOLUTIONS = HERE / "problems", HERE / "solutions"
-CAN_JUDGE = os.geteuid() != 0 and bool(lean.sandbox(Path(tempfile.gettempdir())))
+SANDBOX = bool(lean.sandbox(Path(tempfile.gettempdir())))
+CAN_JUDGE = os.geteuid() != 0 and SANDBOX
+# CI sets this, so that a broken sandbox fails there instead of quietly skipping the tests that matter most.
+if os.environ.get("BOUNTYGATE_REQUIRE_JUDGE") and not CAN_JUDGE:
+    raise SystemExit("the judging tests cannot run: bubblewrap does not start, or this is root")
 
 
 # Optional: a built project that depends on Mathlib, for the Mathlib tests.
@@ -88,6 +95,61 @@ class Vet(unittest.TestCase):
             vet(source="theorem t : 1 = := by sorry")
         with self.assertRaises(lean.LeanError):
             vet(source="theorem a : True := trivial\ntheorem b : True := trivial")
+        with self.assertRaisesRegex(lean.LeanError, "not a Lean name"):
+            vet("good", theorem='t 1 "/tmp/x"')
+
+    def test_finds_the_theorem_left_to_prove(self):
+        goal = "(f : Nat → Nat) : f 0 = f 1 := by sorry\n"
+        for name, source in {
+            "main": "theorem helper : 1 + 1 = 2 := rfl\n@[simp] theorem main " + goal,
+            "A.main": "namespace A\ntheorem main " + goal + "end A\n",
+            "real": "/- a /- b -/\ntheorem fake : False := sorry\n-/\ntheorem real " + goal,
+            "«my thm»": "theorem «my thm» " + goal,
+        }.items():
+            with self.subTest(name):
+                self.assertEqual(vet(source=source)["theorem"], name)
+        with self.assertRaisesRegex(lean.LeanError, "found: a, b"):
+            vet(source="theorem a " + goal + "theorem b " + goal)
+
+    def test_names_that_no_submission_can_match(self):
+        # The judge compares full names, and these contain the name of the module they are in.
+        for source in (
+            "private def P (n : Nat) : Prop := ∃ k, n = 2 * k\ntheorem t (f : Nat → Nat) : P (f 0) := by sorry",
+            "instance : Add Bool := ⟨xor⟩\ntheorem t (f : Bool → Bool) : f true + f false = true := by sorry",
+            "private theorem t (f : Nat → Nat) : f 0 = f 1 := by sorry",
+        ):
+            with self.subTest(source):
+                self.assertIn("unportable-name", codes(vet(source=source), "blocker"))
+        named = "instance xorAdd : Add Bool := ⟨xor⟩\ntheorem t (f : Bool → Bool) : f true + f false = true := by sorry"
+        self.assertNotIn("unportable-name", codes(vet(source=named)))
+
+    def test_refutation_does_not_ask_for_a_counterexample(self):
+        flt = "theorem flt (a b c n : Nat) (hn : n > 2) (ha : a > 0) (hb : b > 0) (h : a ^ n + b ^ n = c ^ n) : False := by sorry\n"
+        for f in vet(source=flt)["findings"]:
+            self.assertNotIn("c ^ n", f["detail"])
+        r = vet(source=flt.replace("(hb : b > 0)", "(hb : n < 3)"))
+        self.assertIn("vacuous", codes(r, "blocker"))
+
+    def test_runs_from_any_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = subprocess.run(
+                [sys.executable, "-m", "bountygate", "vet", str(PROBLEMS / "good.lean")], cwd=tmp, text=True,
+                env={**os.environ, "PYTHONPATH": str(HERE.parent), "XDG_CACHE_HOME": tmp + "/cache"},
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.assertEqual(r.returncode, 0, r.stdout)
+
+    @unittest.skipUnless(SANDBOX, "needs bubblewrap")
+    def test_code_in_the_file_cannot_read_secrets(self):
+        with tempfile.NamedTemporaryFile("w", dir=Path.home(), prefix=".bountygate-test-") as f:
+            f.write("from-home")
+            f.flush()
+            source = ("#eval show IO Unit from do IO.println s!\"{← IO.getEnv \"BOUNTYGATE_SECRET\"}\"\n"
+                      f"#eval show IO Unit from do IO.println (← IO.FS.readFile \"{f.name}\")\n"
+                      "theorem t : 1 = := by sorry\n")
+            with mock.patch.dict(os.environ, BOUNTYGATE_SECRET="from-env"), self.assertRaises(lean.LeanError) as e:
+                vet(source=source)
+        self.assertIn("no such file", str(e.exception))
+        self.assertNotIn("from-", str(e.exception))
 
 
 class Fingerprint(unittest.TestCase):
@@ -100,6 +162,8 @@ class Fingerprint(unittest.TestCase):
         renamed = self.base.replace("(n : Nat) (h : P n) : P (n * n)", "{x : Nat}\n   -- even\n  (hx : P x) : P (x * x)")
         self.assertEqual(self.fp(self.base), self.fp(renamed))
         self.assertEqual(self.fp(self.base), self.fp(self.base.replace("theorem t ", "theorem even_square ")))
+        by = "theorem zz (f : Fin 3 → Nat) (h : f ⟨0, by omega⟩ = 1) : f ⟨1, by omega⟩ = 2 := by sorry"
+        self.assertEqual(self.fp(by), self.fp(by.replace("zz", "aa")))
 
     def test_sees_meaning(self):
         self.assertNotEqual(self.fp(self.base), self.fp(self.base.replace("2 * k", "3 * k")))
@@ -138,13 +202,71 @@ class Workflow(unittest.TestCase):
         self.assertEqual(self.approve("ada ")[0], 1)
         self.assertEqual(self.approve("Emil")[0], 0)
 
-    def test_rejection_and_tampering_block(self):
-        self.lock()
-        self.approve("Ada"), self.approve("Emil")
+    def edit(self, **changes):
         b = json.loads(self.bounty.read_text())
-        b["source"] = b["source"].replace("m * n", "m + n")
+        b.update(changes)
         self.bounty.write_text(json.dumps(b))
+
+    def lock_and_approve(self, name="good", *extra):
+        self.assertEqual(self.lock(name, *extra)[0], 0)
+        self.approve("Ada")
+        self.assertEqual(self.approve("Emil")[0], 0)
+
+    def test_tampering_blocks(self):
+        self.lock_and_approve()
+        source = json.loads(self.bounty.read_text())["source"]
+        self.edit(source=source.replace("m * n", "m + n"))
         self.assertIn("changed after locking", run("status", self.bounty)[1])
+
+    def test_sorry_is_never_a_permitted_axiom(self):
+        for name in ("sorryAx", "«sorryAx»"):
+            self.assertEqual(self.lock("good", "--axiom", name)[0], 2)
+            self.assertFalse(self.bounty.exists())
+        self.lock_and_approve()
+        self.edit(permitted_axioms=["sorryAx"])
+        self.assertIn("sorryAx", run("status", self.bounty)[1])
+        for flags in ([], ["--even-if-not-ready", "--trust-lock"]):
+            self.assertEqual(run("check", self.bounty, SOLUTIONS / "sorry.lean", *flags)[0], 2)
+
+    def test_locking_does_not_discard_a_bounty(self):
+        self.lock_and_approve()
+        self.assertEqual(self.lock()[0], 2)
+        self.assertEqual(run("status", self.bounty)[0], 0)
+        self.assertEqual(self.lock("good", "--force")[0], 0)
+        self.assertEqual(run("status", self.bounty)[0], 1)
+
+    def test_check_vets_again(self):
+        """Deleting the findings from the file, reviews and all, does not make a vacuous bounty payable."""
+        r = vet("vacuous")
+        source = (PROBLEMS / "vacuous.lean").read_text()
+        self.lock("good", "--reviews", 0)
+        self.edit(theorem=r["theorem"], source=source, source_sha256=hashlib.sha256(source.encode()).hexdigest(),
+                  fingerprint=r["fingerprint"], id="bg-" + r["fingerprint"][7:19])
+        self.assertEqual(run("status", self.bounty)[0], 0)
+        solution = self.dir / "solution.lean"
+        solution.write_text(source.replace("sorry", "omega"))
+        status, text = run("check", self.bounty, solution)
+        self.assertEqual(status, 2)
+        self.assertIn("vacuous", text)
+
+    def test_a_bounty_cannot_import_the_project_itself(self):
+        project = self.dir / "project"
+        project.mkdir()
+        (project / "lean-toolchain").write_text(f"leanprover/lean4:v{lean.Toolchain().number}\n")
+        (project / "lakefile.toml").write_text('name = "mine"\n[[lean_lib]]\nname = "Mine"\n')
+        (project / "Mine.lean").write_text("def Mine.zero : Nat := 0\n")
+        subprocess.run(["lake", "build", "Mine"], cwd=project, check=True, stdout=subprocess.DEVNULL)
+        problem = self.dir / "problem.lean"
+        problem.write_text("import Mine\ntheorem t (f : Nat → Nat) : f Mine.zero = f 1 := by sorry\n")
+        self.assertEqual(run("vet", problem, "--project", project)[0], 0)
+        status, text = run("lock", problem, "-o", self.bounty, "--project", project)
+        self.assertEqual(status, 2)
+        self.assertIn("not the project's own files", text)
+
+    def test_the_locked_version_of_lean_is_required(self):
+        with mock.patch.object(lean, "elan_env", lambda version: dict(os.environ)):
+            with self.assertRaisesRegex(lean.LeanError, "locked with Lean 4.0.0"):
+                lean.Toolchain(version="4.0.0")
 
     @unittest.skipUnless(CAN_JUDGE, "needs bubblewrap and a non-root user")
     def test_submissions(self):
@@ -161,6 +283,27 @@ class Workflow(unittest.TestCase):
                 self.assertEqual(status, 1)
                 self.assertIn(reason, text)
                 self.assertEqual(text.count("✗"), 1)
+
+    @unittest.skipUnless(CAN_JUDGE, "needs bubblewrap and a non-root user")
+    def test_what_locks_can_be_solved(self):
+        for problem, proof in {
+            "theorem «my thm» (f : Nat → Nat) (h : ∀ n, f n = f (n + 1)) : f 0 = f 2 := by sorry": "rw [h, h]",
+            "namespace A\ntheorem t (f : Fin 3 → Nat) (h : f ⟨0, by omega⟩ = f ⟨1, by omega⟩) (g : Nat → Nat) :"
+            " g (f ⟨1, by omega⟩) = g (f ⟨0, by omega⟩) := by sorry\nend A": "rw [h]",
+            "instance xorAdd : Add Bool := ⟨xor⟩\ntheorem t (f : Bool → Bool) : f true + f true = false := by sorry":
+                "show xor _ _ = _; simp",
+        }.items():
+            with self.subTest(problem):
+                file, solution = self.dir / "problem.lean", self.dir / "solution.lean"
+                file.write_text(problem)
+                solution.write_text(problem.replace("sorry", proof))
+                args = ["lock", file, "-o", self.bounty, "--force", "--reviews", 0]
+                for code in ("trivial", "no-witness", "overridden-instance"):
+                    if code in codes(vet(source=problem)):
+                        args += ["--accept", f"{code}=test"]
+                self.assertEqual(run(*args)[0], 0)
+                status, text = run("check", self.bounty, solution)
+                self.assertEqual(status, 0, text)
 
 
 @unittest.skipUnless(MATHLIB, "set BOUNTYGATE_MATHLIB to a built project that depends on Mathlib")

@@ -30,6 +30,32 @@ def isLocal (env : Environment) (chal : Name) (n : Name) : Bool :=
   | some idx => env.header.moduleNames[idx.toNat]? == some chal
   | none => false
 
+def isUserFacing (n : Name) : Bool :=
+  !n.isInternalDetail && !n.hasMacroScopes
+
+/-- The theorem to vet when the caller names none: the only one whose proof is `sorry`, or else
+the only one in the file. -/
+def chooseTheorem (chal : Name) : CoreM Name := do
+  let env ← getEnv
+  let theorems := env.constants.map₁.fold (init := #[]) fun acc n c =>
+    match c with
+    | .thmInfo v => if isLocal env chal n then acc.push (n, v) else acc
+    | _ => acc
+  let mut open_ : Array Name := #[]
+  let mut all : Array Name := #[]
+  for (n, v) in theorems do
+    let shown := (privateToUserName? n).getD n
+    if !isUserFacing shown || env.isProjectionFn n then continue
+    if shown matches .str _ "witness" then continue
+    if (← findDeclarationRanges? n).isNone then continue
+    all := all.push n
+    if v.value.hasSorry then open_ := open_.push n
+  if let #[n] := open_ then return n
+  if let #[n] := all then return n
+  let found := if open_.isEmpty then all else open_
+  let names := (found.map fun n => toString ((privateToUserName? n).getD n)).qsort (· < ·)
+  throwError "name the theorem to vet (found: {if names.isEmpty then "none" else ", ".intercalate names.toList})"
+
 /-- Constants whose meaning a statement depends on. Proofs are opaque, so we only follow their types. -/
 def depsOf (ci : ConstantInfo) : Array Name := Id.run do
   let mut out := ci.type.getUsedConstants
@@ -66,6 +92,12 @@ partial def localClosure (env : Environment) (chal : Name) (e : Expr) : Array Na
         stack := (depsOf ci).toList ++ stack
   return order.qsort (fun a b => a.toString < b.toString)
 
+/-- Does the full name of `n` contain the name of the file it is in? That is so for `private`
+declarations and for unnamed instances of library classes. A submission is a different file, so
+its copy gets a different name, and the judge then sees a different statement. -/
+def isUnportable (chal n : Name) : Bool :=
+  ((n.toString (escape := false)).toLower.splitOn (chal.toString.toLower)).length > 1
+
 /-! ### Canonical form, used for the fingerprint
 
 The theorem's own name, bound variable names, binder styles and metadata are dropped, so
@@ -83,22 +115,27 @@ partial def serLevel : Level → String
   | .param n => s!"P({n})"
   | .mvar _ => "?"
 
-partial def ser (e : Expr) : StateM SerState Nat := do
+/-- Lean names helper lemmas after the theorem, as in `foo._proof_1`. Leave that part out. -/
+def neutralName (thm n : Name) : Name :=
+  if n != thm && thm.isPrefixOf n && n.isInternalDetail then n.replacePrefix thm `_statement else n
+
+partial def ser (thm : Name) (e : Expr) : StateM SerState Nat := do
   match e with
-  | .mdata _ b => ser b
+  | .mdata _ b => ser thm b
   | _ =>
     if let some i := (← get).ids[e]? then return i
     let line ← match e with
       | .bvar i => pure s!"b {i}"
       | .sort l => pure s!"s {serLevel l}"
-      | .const n ls => pure s!"c {n} [{",".intercalate (ls.map serLevel)}]"
-      | .app f a => do pure s!"@ {← ser f} {← ser a}"
-      | .lam _ t b _ => do pure s!"L {← ser t} {← ser b}"
-      | .forallE _ t b _ => do pure s!"A {← ser t} {← ser b}"
-      | .letE _ t v b _ => do pure s!"let {← ser t} {← ser v} {← ser b}"
-      | .lit (.natVal n) => pure s!"n {n}"
-      | .lit (.strVal s) => pure s!"q {repr s}"
-      | .proj s i b => do pure s!"p {s} {i} {← ser b}"
+      | .const n ls => pure s!"c {neutralName thm n} [{",".intercalate (ls.map serLevel)}]"
+      | .app f a => do pure s!"@ {← ser thm f} {← ser thm a}"
+      | .lam _ t b _ => do pure s!"L {← ser thm t} {← ser thm b}"
+      | .forallE _ t b _ => do pure s!"A {← ser thm t} {← ser thm b}"
+      | .letE _ t v b _ => do pure s!"let {← ser thm t} {← ser thm v} {← ser thm b}"
+      -- Not a `match`: later versions of Lean have more kinds of literal.
+      | .lit l => pure <|
+        if let .natVal n := l then s!"n {n}" else if let .strVal s := l then s!"q {repr s}" else s!"lit {repr l}"
+      | .proj s i b => do pure s!"p {s} {i} {← ser thm b}"
       | .fvar _ | .mvar _ => pure "hole"
       | .mdata _ _ => pure "unreachable"
     let i := (← get).lines.size
@@ -107,17 +144,18 @@ partial def ser (e : Expr) : StateM SerState Nat := do
 
 def canonical (env : Environment) (chal : Name) (ci : ConstantInfo) : String := Id.run do
   let mut s : SerState := {}
-  let (i, s') := (ser ci.type).run s
+  let (i, s') := (ser ci.name ci.type).run s
   s := s'
   let mut heads := #[s!"statement {ci.levelParams} : {i}"]
-  for n in localClosure env chal ci.type do
+  let locals := (localClosure env chal ci.type).map fun n => (neutralName ci.name n, n)
+  for (shown, n) in locals.qsort (fun a b => a.1.toString < b.1.toString) do
     let some d := env.find? n | continue
-    let (t, s1) := (ser d.type).run s
+    let (t, s1) := (ser ci.name d.type).run s
     s := s1
-    let mut h := s!"local {n} {d.levelParams} : {t}"
+    let mut h := s!"local {shown} {d.levelParams} : {t}"
     match d with
-    | .defnInfo v => let (x, s2) := (ser v.value).run s; s := s2; h := h ++ s!" def {x}"
-    | .opaqueInfo v => let (x, s2) := (ser v.value).run s; s := s2; h := h ++ s!" opaque {x}"
+    | .defnInfo v => let (x, s2) := (ser ci.name v.value).run s; s := s2; h := h ++ s!" def {x}"
+    | .opaqueInfo v => let (x, s2) := (ser ci.name v.value).run s; s := s2; h := h ++ s!" opaque {x}"
     | .inductInfo v => h := h ++ s!" inductive {v.numParams} {v.ctors}"
     | .ctorInfo v => h := h ++ s!" ctor {v.cidx}"
     | .axiomInfo _ => h := h ++ " axiom"
@@ -334,9 +372,6 @@ def showExists (e : Expr) : MetaM Format :=
 def oneLine (s : String) : String :=
   " ".intercalate ((s.split (·.isWhitespace)).toList.map (·.toString) |>.filter (· != ""))
 
-def isUserFacing (n : Name) : Bool :=
-  !n.isInternalDetail && !n.hasMacroScopes
-
 def notationTypes : List Name :=
   [``ParserDescr, ``TrailingParserDescr, ``Macro, ``PrettyPrinter.Unexpander,
    ``Term.TermElab, ``PrettyPrinter.Delaborator.Delab]
@@ -365,9 +400,18 @@ def vet (chal thm : Name) (budget : Nat) : MetaM Json := do
   for n in rogue do
     fs := fs.push { code := "extra-axiom", severity := "blocker", message := s!"the file declares an axiom `{n}`" }
   let broken := fs.any (·.severity == "blocker")
+  let unportable := (closure.push thm).filter (isUnportable chal) |>.map fun n => (privateToUserName? n).getD n
+  for n in unportable do
+    unless unportable.any (fun m => m != n && m.isPrefixOf n) do
+      fs := fs.push { code := "unportable-name", severity := "blocker", message := s!"`{n}` is private or has no name of its own, so no submission can match this statement and nobody could be paid", detail := "remove `private`, or give the instance a name" }
 
   -- 2. Shape of the statement
-  let (needsWitness, constrained, unused, conclFalse, vacuity, expected) ← forallTelescope ty fun xs concl => do
+  let (needsWitness, constrained, unused, conclFalse, vacuity, expected, goal) ← forallTelescope ty fun xs concl => do
+    -- `P → Q → False` says that P refutes Q. Q is the claim, so nobody should have to show that it can hold.
+    let mut (xs, concl) := (xs, concl)
+    if concl.isConstOf ``False && !xs.isEmpty then
+      let claim ← inferType xs.back!
+      if ← isProp claim then (xs, concl) := (xs.pop, mkNot claim)
     let mut needs := false      -- hypotheses the author wrote, which someone should show can hold
     let mut constrained := false -- those, or type class assumptions
     let mut unused : Array String := #[]
@@ -392,7 +436,8 @@ def vet (chal thm : Name) (budget : Nat) : MetaM Json := do
     let mut ex := mkConst ``True
     for x in xs.reverse do
       ex ← mkAppM ``Exists #[← mkLambdaFVars #[x] ex]
-    return (needs, constrained, unused, concl.isConstOf ``False, vac, ex)
+    let conclFalse := concl.isConstOf ``False
+    return (needs && !conclFalse, constrained, unused, conclFalse, vac, ex, ← mkForallFVars xs concl)
   for u in unused do
     fs := fs.push { code := "unused-variable", severity := "warning", message := s!"variable `{u}` is never used, which often means a typo or a missing hypothesis" }
 
@@ -409,14 +454,14 @@ def vet (chal thm : Name) (budget : Nat) : MetaM Json := do
         fs := fs.push { code := "vacuous", severity := "blocker", message := "the hypotheses contradict each other, so the statement holds for no interesting reason", detail := s!"`{tac}` derives False from the hypotheses alone" }
     if hypStatus != "contradictory" then
       let (_, s) ← (tryCatchRuntimeEx (limited budget (do
-          let r ← withLocalDeclD `h ty fun h => do
-            let (_, s) ← (search ty h #[] 3000).run {}
+          let r ← withLocalDeclD `h goal fun h => do
+            let (_, s) ← (search goal h #[] 3000).run {}
             let c ← s.counter.mapM fun (v, pf) => do return (v, ← mkLambdaFVars #[h] pf)
             return { s with counter := c }
           return ((), r))) (fun _ => return ((), {})))
       let mut refuted := false
       if let some (vals, pf) := s.counter then
-        if ← certified (mkNot ty) pf then
+        if ← certified (mkNot goal) pf then
           refuted := true
           fs := fs.push { code := "false", severity := "blocker", message := "the statement is false as written", detail := s!"counterexample: {← showVals vals}" }
       unless refuted do
@@ -520,9 +565,12 @@ def vet (chal thm : Name) (budget : Nat) : MetaM Json := do
     ("project_modules", toJson otherModules.toList.eraseDups),
     ("findings", toJson fs)]
 
-/-- `#bounty_vet Module theorem budget "out.json"` -/
-elab "#bounty_vet " m:ident t:ident b:num out:str : command => liftTermElabM do
-  let j ← vet m.getId t.getId b.getNat
+/-- `#bounty_vet Module theorem budget "out.json"`. The theorem may be left out if it is clear. -/
+elab "#bounty_vet " m:ident t:(ident)? b:num out:str : command => liftTermElabM do
+  let thm ← match t with
+    | some t => pure t.getId
+    | none => chooseTheorem m.getId
+  let j ← vet m.getId thm b.getNat
   IO.FS.writeFile out.getString j.pretty
 
 end BountyGate

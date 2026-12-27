@@ -6,20 +6,32 @@ import argparse
 import datetime as dt
 import hashlib
 import json
+import math
 import sys
+import traceback
 from pathlib import Path
 
 from . import __version__, lean
+from .bounty import SCHEMA, content_problems, count, is_hard_blocker, load, problems, save, terms
 
-SCHEMA = "bountygate/1"
-AXIOMS = ["propext", "Quot.sound", "Classical.choice"]
-# A bounty for an easy theorem can be a deliberate choice. A false or vacuous one cannot.
-ACCEPTABLE_BLOCKERS = {"trivial", "known"}
 MARK = {"blocker": "✗", "warning": "!", "info": "·"}
 
 
-def count(n: int, thing: str) -> str:
-    return f"{n} {thing}" + ("" if n == 1 else "s")
+def printable(text: str) -> str:
+    """Compiler output can quote a submission, which must not be able to redraw the terminal."""
+    return "".join(c if c.isprintable() or c in "\n\t" else "\N{REPLACEMENT CHARACTER}" for c in text)
+
+
+def warn_if_open(r: dict):
+    if not r["sandboxed"]:
+        print("warning: bubblewrap is missing or cannot start, so the code in this file ran without a sandbox",
+              file=sys.stderr)
+
+
+def show_axioms(bounty: dict):
+    extra = [x for x in bounty["permitted_axioms"] if x not in lean.STANDARD_AXIOMS]
+    if extra:
+        print("  ! proofs may assume these non-standard axioms: " + ", ".join(extra))
 
 
 def show_report(r: dict):
@@ -48,44 +60,6 @@ def show_report(r: dict):
         print("\nCLEAN: no problems found by automation. People still need to confirm the meaning.")
 
 
-def problems(bounty: dict) -> list[str]:
-    """Why this bounty is not ready to publish. An empty list means it is."""
-    out = []
-    accepted = bounty["accepted"]
-    for f in bounty["vet"]["findings"]:
-        if f["severity"] == "blocker" and not (f["code"] in ACCEPTABLE_BLOCKERS and f["code"] in accepted):
-            out.append(f"{f['code']}: {f['message']}")
-        if f["severity"] == "warning" and f["code"] not in accepted:
-            line = f"{f['code']} has no answer"
-            if line not in out:
-                out.append(line)
-    if hashlib.sha256(bounty["source"].encode()).hexdigest() != bounty["source_sha256"]:
-        out.append("the Lean source was changed after locking")
-    latest = {}
-    for r in bounty["reviews"]:
-        if r["fingerprint"] == bounty["fingerprint"]:
-            latest[r["by"].strip().casefold()] = r
-    rejected = [r["by"] for r in latest.values() if r["verdict"] == "reject"]
-    approved = [r for r in latest.values() if r["verdict"] == "approve"]
-    if rejected:
-        out.append("rejected by " + ", ".join(rejected))
-    missing = bounty["reviews_required"] - len(approved)
-    if missing > 0:
-        out.append(f"needs {count(missing, 'more approving review')}")
-    return out
-
-
-def load(path: str) -> dict:
-    data = json.loads(Path(path).read_text())
-    if data.get("schema") != SCHEMA:
-        raise lean.LeanError(f"{path} is not a {SCHEMA} file")
-    return data
-
-
-def save(path: str, data: dict):
-    Path(path).write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
-
-
 def parse_accept(items) -> dict:
     out = {}
     for item in items or []:
@@ -97,7 +71,8 @@ def parse_accept(items) -> dict:
 
 
 def cmd_vet(a) -> int:
-    r = lean.vet(Path(a.file).read_text(), a.theorem, a.project, a.budget, a.timeout)
+    r = lean.vet(Path(a.file).read_text(encoding="utf-8"), a.theorem, a.project, a.budget, a.timeout)
+    warn_if_open(r)
     if a.json:
         print(json.dumps(r, indent=2, ensure_ascii=False))
     else:
@@ -106,9 +81,14 @@ def cmd_vet(a) -> int:
 
 
 def cmd_lock(a) -> int:
-    source = Path(a.file).read_text()
-    r = lean.vet(source, a.theorem, a.project, a.budget, a.timeout)
+    if Path(a.output).exists() and not a.force:
+        raise lean.LeanError(f"{a.output} already exists. Replacing it would discard its reviews; use --force to do that")
     accepted = parse_accept(a.accept)
+    axioms = lean.check_axioms(a.axiom or lean.STANDARD_AXIOMS)
+    source = Path(a.file).read_text(encoding="utf-8")
+    r = lean.vet(source, a.theorem, a.project, a.budget, a.timeout, dependencies_only=True)
+    warn_if_open(r)
+    lean.check_packages(r["environment"]["packages"])
     unknown = set(accepted) - {f["code"] for f in r["findings"]}
     if unknown:
         raise lean.LeanError("--accept names findings that were not reported: " + ", ".join(sorted(unknown)))
@@ -125,14 +105,15 @@ def cmd_lock(a) -> int:
         "source": source,
         "source_sha256": hashlib.sha256(source.encode()).hexdigest(),
         "environment": r["environment"],
-        "permitted_axioms": a.axiom or AXIOMS,
+        "permitted_axioms": axioms,
         "definitions": r["definitions"],
-        "vet": {"tool": f"bountygate {__version__}", "hypotheses": r["hypotheses"], "findings": r["findings"]},
+        "vet": {"tool": f"bountygate {__version__}", "budget": a.budget, "sandboxed": r["sandboxed"],
+                "hypotheses": r["hypotheses"], "findings": r["findings"]},
         "accepted": accepted,
         "reviews_required": a.reviews,
         "reviews": [],
     }
-    open_items = [p for p in problems(bounty) if not p.startswith("needs ")]
+    open_items = content_problems(bounty)
     if open_items:
         show_report(r)
         print("\nNot locked:")
@@ -141,6 +122,8 @@ def cmd_lock(a) -> int:
         return 1
     save(a.output, bounty)
     print(f"Locked {bounty['id']} in {a.output}. It needs {count(a.reviews, 'approving review')} before it goes live.")
+    print(f"  terms {terms(bounty)}")
+    show_axioms(bounty)
     return 0
 
 
@@ -148,8 +131,10 @@ def cmd_review(a) -> int:
     b = load(a.bounty)
     if len(a.reads_as.split()) < 5:
         raise lean.LeanError("--reads-as should restate the Lean statement in your own words")
+    if not a.by.strip():
+        raise lean.LeanError("--by should name the reviewer")
     b["reviews"].append({
-        "by": a.by, "date": dt.date.today().isoformat(), "fingerprint": b["fingerprint"],
+        "by": a.by, "date": dt.date.today().isoformat(), "fingerprint": b["fingerprint"], "terms": terms(b),
         "verdict": "reject" if a.reject else "approve", "reads_as": a.reads_as,
     })
     save(a.bounty, b)
@@ -158,9 +143,11 @@ def cmd_review(a) -> int:
 
 def cmd_status(a) -> int:
     b = load(a.bounty)
-    print(f"{b['id']}  {b['title'] or b['theorem']}")
+    print(f"{b['id']}  {b.get('title') or b['theorem']}")
+    print(f"  terms {terms(b)}")
+    show_axioms(b)
     for r in b["reviews"]:
-        print(f"  {r['verdict']} by {r['by']}: \"{r['reads_as']}\"")
+        print(printable(f"  {r['verdict']} by {r['by']}: \"{r['reads_as']}\""))
     todo = problems(b)
     for p in todo:
         print(f"  - {p}")
@@ -173,13 +160,21 @@ def cmd_check(a) -> int:
     todo = problems(b)
     if todo and not a.even_if_not_ready:
         raise lean.LeanError("this bounty is not ready, so nothing can be paid on it: " + "; ".join(todo))
+    packages = b["environment"]["packages"]
+    if packages and not a.project:
+        raise lean.LeanError("this bounty has dependencies: pass --project with a built copy of them")
     if not a.trust_lock:
-        now = lean.vet(b["source"], b["theorem"], a.project, budget=1)
+        now = lean.vet(b["source"], b["theorem"], a.project, b["vet"].get("budget", 20000), a.timeout,
+                       version=b["environment"]["lean"], dependencies_only=True)
         if now["fingerprint"] != b["fingerprint"]:
-            raise lean.LeanError("the locked source no longer matches its fingerprint: wrong Lean version, or an edited file")
-    solution = Path(a.solution).read_text()
+            raise lean.LeanError("the locked source no longer matches its fingerprint, so the file was edited")
+        # The findings in the file are only what the file says. Look again before money depends on them.
+        found = [f"{f['code']}: {f['message']}" for f in now["findings"] if is_hard_blocker(f)]
+        if found and not a.even_if_not_ready:
+            raise lean.LeanError("this bounty does not pass vetting, so nothing can be paid on it: " + "; ".join(found))
+    solution = Path(a.solution).read_text(encoding="utf-8")
     r = lean.compare(b, solution, a.project, a.paranoid, a.inadvisably_no_sandbox, a.timeout)
-    r["bounty"], r["fingerprint"] = b["id"], b["fingerprint"]
+    r["bounty"], r["fingerprint"], r["terms"] = b["id"], b["fingerprint"], terms(b)
     r["solution_sha256"] = hashlib.sha256(solution.encode()).hexdigest()
     if a.json:
         print(json.dumps(r, indent=2, ensure_ascii=False))
@@ -187,13 +182,33 @@ def cmd_check(a) -> int:
         print(("ACCEPTED" if r["accepted"] else "REJECTED") + f"  {b['id']}  {b['theorem']}")
         for x in r["reasons"]:
             print(f"  ✗ {x['message']}")
-            for line in x["detail"].splitlines()[:8]:
+            for line in printable(x["detail"]).splitlines()[:8]:
                 print(f"      {line}")
+        show_axioms(b)
         if r["accepted"]:
             print(f"  checked by: {', '.join(r['kernels'])}")
         if not r["sandboxed"]:
             print("  ! ran without a sandbox, so do not rely on this for a payout")
     return 0 if r["accepted"] else 1
+
+
+def positive(text: str) -> int:
+    if int(text) < 1:
+        raise argparse.ArgumentTypeError("should be at least 1")
+    return int(text)
+
+
+def not_negative(text: str) -> int:
+    if int(text) < 0:
+        raise argparse.ArgumentTypeError("cannot be negative")
+    return int(text)
+
+
+def amount(text: str):
+    n = float(text)
+    if not math.isfinite(n) or n < 0:
+        raise argparse.ArgumentTypeError("should be a number that is not negative")
+    return int(n) if n == int(n) else n
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -203,14 +218,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     def lean_options(q):
         q.add_argument("--project", help="Lake project whose Lean version and dependencies to use")
-        q.add_argument("--timeout", type=int, default=3600, help="seconds before giving up")
+        q.add_argument("--timeout", type=positive, default=3600, help="seconds before giving up")
 
     for name, fn, text in (("vet", cmd_vet, "look for problems in a statement"),
                            ("lock", cmd_lock, "vet a statement and freeze it as a bounty file")):
         q = sub.add_parser(name, help=text)
         q.add_argument("file")
         q.add_argument("theorem", nargs="?")
-        q.add_argument("--budget", type=int, default=20000, help="heartbeats (thousands) per tactic")
+        q.add_argument("--budget", type=positive, default=20000, help="heartbeats (thousands) per tactic")
         lean_options(q)
         q.set_defaults(fn=fn)
         if name == "vet":
@@ -218,11 +233,12 @@ def build_parser() -> argparse.ArgumentParser:
         else:
             q.add_argument("-o", "--output", default="bounty.json")
             q.add_argument("--title", default="")
-            q.add_argument("--reward", type=float)
+            q.add_argument("--reward", type=amount)
             q.add_argument("--currency", default="USD")
-            q.add_argument("--reviews", type=int, default=2, help="approving reviews needed (default 2)")
+            q.add_argument("--reviews", type=not_negative, default=2, help="approving reviews needed (default 2)")
             q.add_argument("--accept", action="append", metavar="CODE=REASON")
-            q.add_argument("--axiom", action="append", help="allowed axiom (repeat; default: the standard three)")
+            q.add_argument("--axiom", action="append", help="allowed axiom, instead of the standard three (repeat)")
+            q.add_argument("--force", action="store_true", help="replace an existing bounty file and its reviews")
 
     q = sub.add_parser("review", help="record what the statement says, in a person's own words")
     q.add_argument("bounty")
@@ -244,16 +260,23 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--json", action="store_true")
     q.add_argument("--paranoid", action="store_true", help="also run the independent kernels bundled with Lean")
     q.add_argument("--even-if-not-ready", action="store_true")
-    q.add_argument("--trust-lock", action="store_true", help="skip recomputing the fingerprint")
+    q.add_argument("--trust-lock", action="store_true", help="skip vetting the locked statement again")
     q.add_argument("--inadvisably-no-sandbox", action="store_true")
     q.set_defaults(fn=cmd_check)
     return p
 
 
 def main(argv=None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
     a = build_parser().parse_args(argv)
     try:
         return a.fn(a)
-    except (lean.LeanError, OSError, json.JSONDecodeError) as e:
-        print(f"error: {e}", file=sys.stderr)
-        return 2
+    except (lean.LeanError, OSError, json.JSONDecodeError, UnicodeDecodeError) as e:
+        print(f"error: {printable(str(e))}", file=sys.stderr)
+    except Exception:
+        # Python would exit with 1 here, and 1 means "rejected".
+        traceback.print_exc()
+        print("error: this is a bug in bountygate, not a verdict", file=sys.stderr)
+    return 2
