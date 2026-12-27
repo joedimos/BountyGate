@@ -11,8 +11,9 @@ import sys
 import traceback
 from pathlib import Path
 
-from . import __version__, lean
-from .bounty import SCHEMA, content_problems, count, is_hard_blocker, load, problems, save, terms
+from . import __version__, lean, signing
+from .bounty import (SCHEMA, content_problems, count, is_hard_blocker, is_signed, load, problems, save, signed_text,
+                     terms)
 
 MARK = {"blocker": "✗", "warning": "!", "info": "·"}
 
@@ -134,22 +135,32 @@ def cmd_review(a) -> int:
         raise lean.LeanError("--reads-as should restate the Lean statement in your own words")
     if not a.by.strip():
         raise lean.LeanError("--by should name the reviewer")
-    b["reviews"].append({
+    review = {
         "by": a.by, "date": dt.date.today().isoformat(), "fingerprint": b["fingerprint"], "terms": terms(b),
         "verdict": "reject" if a.reject else "approve", "reads_as": a.reads_as,
-    })
+    }
+    if a.sign:
+        review["signature"] = signing.sign(signed_text(review), a.sign)
+    b["reviews"].append(review)
     save(a.bounty, b)
     return cmd_status(a)
 
 
 def cmd_status(a) -> int:
     b = load(a.bounty)
+    todo = problems(b, a.signers)
+    if getattr(a, "json", False):
+        print(json.dumps({"bounty": b["id"], "theorem": b["theorem"], "fingerprint": b["fingerprint"], "terms": terms(b),
+                          "ready": not todo, "problems": todo, "reviews_signed": bool(a.signers)}, indent=2, ensure_ascii=False))
+        return 1 if todo else 0
     print(f"{b['id']}  {b.get('title') or b['theorem']}")
     print(f"  terms {terms(b)}")
     show_axioms(b)
+    for code, reason in b["accepted"].items():
+        print(printable(f"  ! accepted {code}: \"{reason}\""))
     for r in b["reviews"]:
-        print(printable(f"  {r['verdict']} by {r['by']}: \"{r['reads_as']}\""))
-    todo = problems(b)
+        signed = "" if not a.signers else " (signed)" if is_signed(r, a.signers) else " (NOT SIGNED)"
+        print(printable(f"  {r['verdict']} by {r['by']}{signed}: \"{r['reads_as']}\""))
     for p in todo:
         print(f"  - {p}")
     print("NOT READY" if todo else "READY to publish")
@@ -158,7 +169,9 @@ def cmd_status(a) -> int:
 
 def cmd_check(a) -> int:
     b = load(a.bounty)
-    todo = problems(b)
+    if a.terms and a.terms != terms(b):
+        raise lean.LeanError(f"these are not the terms that were published: the file has {terms(b)}")
+    todo = problems(b, a.signers)
     if todo and not a.even_if_not_ready:
         raise lean.LeanError("this bounty is not ready, so nothing can be paid on it: " + "; ".join(todo))
     packages = b["environment"]["packages"]
@@ -170,12 +183,15 @@ def cmd_check(a) -> int:
         if now["fingerprint"] != b["fingerprint"]:
             raise lean.LeanError("the locked source no longer matches its fingerprint, so the file was edited")
         # The findings in the file are only what the file says. Look again before money depends on them.
-        found = [f"{f['code']}: {f['message']}" for f in now["findings"] if is_hard_blocker(f)]
+        # Code that nobody has accepted can also forge what this second look says.
+        found = [f"{f['code']}: {f['message']}" for f in now["findings"]
+                 if is_hard_blocker(f) or (f["code"] == "runs-code" and "runs-code" not in b["accepted"])]
         if found and not a.even_if_not_ready:
             raise lean.LeanError("this bounty does not pass vetting, so nothing can be paid on it: " + "; ".join(found))
     solution = Path(a.solution).read_text(encoding="utf-8")
     r = lean.compare(b, solution, a.project, a.paranoid, a.inadvisably_no_sandbox, a.timeout)
     r["bounty"], r["fingerprint"], r["terms"] = b["id"], b["fingerprint"], terms(b)
+    r["reviews_signed"] = bool(a.signers)
     r["solution_sha256"] = hashlib.sha256(solution.encode()).hexdigest()
     if a.json:
         print(json.dumps(r, indent=2, ensure_ascii=False))
@@ -221,6 +237,9 @@ def build_parser() -> argparse.ArgumentParser:
         q.add_argument("--project", help="Lake project whose Lean version and dependencies to use")
         q.add_argument("--timeout", type=positive, default=3600, help="seconds before giving up")
 
+    def signed_only(q):
+        q.add_argument("--signers", metavar="FILE", help="only count approvals signed by these people (allowed_signers format)")
+
     for name, fn, text in (("vet", cmd_vet, "look for problems in a statement"),
                            ("lock", cmd_lock, "vet a statement and freeze it as a bounty file")):
         q = sub.add_parser(name, help=text)
@@ -248,16 +267,22 @@ def build_parser() -> argparse.ArgumentParser:
     g = q.add_mutually_exclusive_group(required=True)
     g.add_argument("--approve", action="store_true")
     g.add_argument("--reject", action="store_true")
+    q.add_argument("--sign", metavar="KEY", help="sign the review with this SSH key")
+    signed_only(q)
     q.set_defaults(fn=cmd_review)
 
     q = sub.add_parser("status", help="say whether a bounty is ready to publish")
     q.add_argument("bounty")
+    q.add_argument("--json", action="store_true")
+    signed_only(q)
     q.set_defaults(fn=cmd_status)
 
     q = sub.add_parser("check", help="judge a submitted proof with `lake comparator`")
     q.add_argument("bounty")
     q.add_argument("solution")
     lean_options(q)
+    q.add_argument("--terms", metavar="HASH", help="refuse unless these are the bounty's terms")
+    signed_only(q)
     q.add_argument("--json", action="store_true")
     q.add_argument("--paranoid", action="store_true", help="also run the independent kernels bundled with Lean")
     q.add_argument("--even-if-not-ready", action="store_true")

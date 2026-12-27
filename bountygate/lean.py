@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import uuid
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -115,7 +116,8 @@ class Toolchain:
         folder = base / "bountygate" / key
         if not (folder / "BountyGate.olean").exists():
             folder.mkdir(parents=True, exist_ok=True)
-            part = folder / f"part-{os.getpid()}.olean"
+            # Another process or thread may be doing the same, so each one needs its own name.
+            part = folder / f"part-{uuid.uuid4().hex}.olean"
             # Lean only compiles files under the directory it runs in.
             out = _run([self.lean, "-o", part, ENGINE.name], cwd=HERE, env={**os.environ, "LEAN_PATH": ""})
             if out.returncode != 0:
@@ -148,6 +150,14 @@ def sandbox(writable: Path, readable=()):
     return prefix if ok.returncode == 0 else []
 
 
+def runs_code(active) -> dict:
+    return {
+        "code": "runs-code", "severity": "warning",
+        "message": f"the file uses {', '.join(f'`{x}`' for x in active)}, which can run code of its own",
+        "detail": "such code can forge this report, or make the statement differ between here and the judge, so read the source",
+    }
+
+
 def vet(source: str, theorem: str | None = None, project=None, budget=20000, timeout=3600,
         version=None, dependencies_only=False) -> dict:
     """Run the engine on a source file and return its report, with a fingerprint added.
@@ -160,33 +170,53 @@ def vet(source: str, theorem: str | None = None, project=None, budget=20000, tim
     path = tc.dependency_path() if dependencies_only else tc.path
     with tempfile.TemporaryDirectory(prefix="bountygate-") as tmp:
         tmp = Path(tmp).resolve()
-        box = sandbox(tmp, [tc.prefix, engine, *path])
+        # Each step writes to its own folder, so code in the file cannot plant anything for a later step.
+        scan, build, report = tmp / "scan", tmp / "build", tmp / "report"
         # Lean files run code while they compile, so do not hand them this process's secrets.
         env = {k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL", "LEAN_NUM_THREADS") if k in os.environ}
-        env.update(HOME=str(tmp), LEAN_PATH=":".join([str(tmp), str(engine), *path]))
-        problem = tmp / f"{CHALLENGE}.lean"
-        problem.write_text(source, encoding="utf-8")
-        out = _run([*box, tc.lean, "-o", tmp / f"{CHALLENGE}.olean", problem], cwd=tmp, env=env, timeout=timeout)
+
+        def lean(folder, *args, also=()):
+            box = sandbox(folder, [tc.prefix, engine, *path, *also])
+            # The engine comes first and the file last, so that the file cannot stand in for another module.
+            lean_path = ":".join(map(str, [engine, *path, *also]))
+            out = _run([*box, tc.lean, *args], cwd=folder, env={**env, "HOME": str(folder), "LEAN_PATH": lean_path},
+                       timeout=timeout)
+            return out, bool(box)
+
+        def command(folder, text):
+            """Run one of the engine's commands and return the JSON that it writes, or its error."""
+            driver, result = folder / "Driver.lean", folder / "out.json"
+            driver.write_text(text.format(out=f'"{result}"'), encoding="utf-8")
+            out, _ = lean(folder, driver, also=() if folder == scan else (build,))
+            if result.exists():
+                return json.loads(result.read_text(encoding="utf-8")), None
+            error = re.sub(r"^vet:\d+:\d+: error: ", "", out.stdout.replace(str(driver), "vet").strip())
+            return None, error[-3000:] or f"Lean stopped with code {out.returncode} and wrote no report"
+
+        for folder in (scan, build, report):
+            folder.mkdir()
+            (folder / f"{CHALLENGE}.lean").write_text(source, encoding="utf-8")
+        # This comes first and never runs the file, so nothing in the file can influence what it finds.
+        active, scan_error = command(scan, f'import BountyGate\n#bounty_scan "{scan / CHALLENGE}.lean" {{out}}\n')
+        out, sandboxed = lean(build, "-o", build / f"{CHALLENGE}.olean", build / f"{CHALLENGE}.lean")
         if out.returncode != 0:
-            text = out.stdout.replace(str(problem), "file").strip()[-3000:] or f"Lean stopped with code {out.returncode}"
+            text = out.stdout.replace(str(build / f"{CHALLENGE}.lean"), "file").strip()[-3000:]
+            text = text or f"Lean stopped with code {out.returncode}"
             if dependencies_only and project and "unknown module prefix" in text:
                 text += "\na bounty can import the project's dependencies, but not the project's own files"
             raise LeanError("the file does not compile:\n" + text)
-        driver = tmp / "Driver.lean"
-        report = tmp / "report.json"
-        driver.write_text(
-            f"import {CHALLENGE}\nimport BountyGate\n"
-            f'#bounty_vet {CHALLENGE} {theorem or ""} {budget} "{report}"\n', encoding="utf-8"
-        )
-        out = _run([*box, tc.lean, driver], cwd=tmp, env=env, timeout=timeout)
-        if not report.exists():
-            text = re.sub(r"^vet:\d+:\d+: error: ", "", out.stdout.replace(str(driver), "vet").strip())
-            raise LeanError(text[-3000:] or f"Lean stopped with code {out.returncode}")
-        data = json.loads(report.read_text(encoding="utf-8"))
+        if active is None:
+            raise LeanError("the file could not be read before compiling it:\n" + scan_error)
+        data, error = command(report, f"import {CHALLENGE}\nimport BountyGate\n"
+                                      f"#bounty_vet {CHALLENGE} {theorem or ''} {budget} {{out}}\n")
+        if data is None:
+            raise LeanError(error + (f"\n{runs_code(active)['message']}" if active else ""))
+    if active:
+        data["findings"].append(runs_code(active))
     canonical = data.pop("canonical")
     data["fingerprint"] = "sha256:" + hashlib.sha256(canonical.encode()).hexdigest()
     data["environment"] = {"lean": tc.number, "packages": tc.packages()}
-    data["sandboxed"] = bool(box)
+    data["sandboxed"] = sandboxed
     return data
 
 
@@ -288,7 +318,8 @@ def compare(bounty: dict, solution: str, project=None, paranoid=False, no_sandbo
             cmd.append("--paranoid")
         if no_sandbox:
             cmd.append("--inadvisably-no-sandbox")
-        out = _run(cmd, cwd=folder, env=elan_env(bounty["environment"]["lean"]), timeout=timeout, stderr=subprocess.PIPE)
+        out = _run(cmd, cwd=folder, env=elan_env(bounty["environment"]["lean"]), timeout=timeout,
+                   stderr=subprocess.PIPE)
     try:
         report = json.loads(out.stdout)
         if not isinstance(report, dict):

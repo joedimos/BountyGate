@@ -34,13 +34,18 @@ bountygate lock problem.lean -o bounty.json --title "Products of sums of two squ
 # 3. Two people say, in their own words, what the Lean means
 bountygate review bounty.json --by Ada --approve --reads-as "If m and n are sums of two squares, so is mn"
 
-# 4. Judge a submission
-bountygate check bounty.json solution.lean
+# 4. Store the `terms` hash that this prints, and publish
+bountygate status bounty.json
+
+# 5. Judge a submission against exactly what you published
+bountygate check bounty.json solution.lean --terms sha256:...
 ```
 
 `vet` and `lock` pick the theorem whose proof is `sorry`. If there are several, name one: `bountygate vet problem.lean Namespace.name`.
 
 For a statement that imports Mathlib, add `--project path/to/project`, where the project is already built. The bounty file records the exact version of every dependency. A bounty can import the project's dependencies, but not the project's own files, because a solver would not have them.
+
+`vet`, `status` and `check` take `--json`, for use from other programs.
 
 Exit codes: 0 for clean, ready or accepted; 1 for blocked, not ready or rejected; 2 for an error, which is never a verdict on a proof.
 
@@ -64,6 +69,7 @@ Only `trivial` and `known` can be accepted, with `--accept trivial="a warm-up fo
 
 | Code | Meaning |
 | --- | --- |
+| `runs-code` | the file contains `#eval`, a macro, an `initialize` or anything else that can run code, and code can forge a report |
 | `no-witness` | nobody has shown that the hypotheses can hold together |
 | `unused-variable`, `ignored-argument` | often a typo or a missing hypothesis |
 | `placeholder-definition`, `opaque-definition` | a definition that says nothing |
@@ -82,7 +88,23 @@ Its `fingerprint` is a hash of what the statement means to Lean, including the d
 
 A review approves the `terms`: a hash of everything in the file except the title, the reward and the reviews. If the allowed axioms, the Lean version, a finding or the source changes, earlier approvals stop counting. A rejection stands until the same person approves.
 
-The file is not signed, so someone who can edit it can also edit the reviews. **When you publish a bounty, store its `terms` hash somewhere else**, and compare it with the one that `check --json` reports before you pay. `lock` and `status` print it too.
+Someone who can edit the file can also edit its reviews. **When you publish a bounty, store its `terms` hash somewhere else**, and pass it to `check --terms`, which refuses a file with any other terms.
+
+### Signed reviews
+
+`--by` is only a name. To make sure that a review comes from the person it names, have reviewers sign with the SSH keys they already have:
+
+```
+bountygate review bounty.json --by ada@example.com --approve --reads-as "..." --sign ~/.ssh/id_ed25519
+```
+
+List the reviewers you trust in a file, in the format that [`ssh-keygen` calls `allowed_signers`](https://man.openbsd.org/ssh-keygen#ALLOWED_SIGNERS), with one name and public key per line:
+
+```
+ada@example.com ssh-ed25519 AAAAC3Nza...
+```
+
+Then pass `--signers FILE` to `status` and `check`, and approvals without a valid signature do not count. Rejections count either way. Signing needs OpenSSH 8.2 or later.
 
 ## How proofs are judged
 
@@ -95,11 +117,10 @@ It does not implement its own judge. It rebuilds the locked statement and hands 
 ## Limits
 
 - **A clean report is not proof that the statement is right.** Automation misses subtle contradictions, and it cannot know what you intended. That is what the reviews are for.
-- **`vet` guards against mistakes, not hostile authors.** Lean files can run code while they compile. With `bubblewrap`, that code has no network, cannot see home directories, gets no environment variables beyond `PATH` and the locale, and can only write to a temporary folder. Without it, the tool prints a warning and the code runs with your permissions. Either way, a determined author could still forge a report. If strangers can post bounties, run `vet` on your own server in a throwaway container.
-- **Memory and disk are not limited.** `--timeout` bounds the time. If strangers submit proofs, also run `check` in a container or systemd scope with a memory limit.
-- **Reviews are not signed.** `--by` is only a name. A platform should fill it in from a logged-in account.
+- **Lean files can run code while they compile, and that code can forge a report.** So `vet` first reads the file without running it and reports `runs-code` if it finds anything that could. Do not accept that warning for a file from someone you do not trust. The check errs on the side of reporting, but it is new, and nobody else has tried to break it yet. If strangers can post bounties, also run `vet` on your own server in a throwaway container.
+- **The sandbox needs `bubblewrap`.** With it, code in a file has no network, cannot see home directories, gets no environment variables beyond `PATH` and the locale, and can only write to a temporary folder. Without it, `vet` prints a warning and the code runs with your permissions.
+- **Memory and disk are not limited.** `--timeout` bounds the time. If strangers submit proofs, run `check` in a container or systemd scope with a memory limit. A submission that exceeds the limit is rejected, so leave honest ones enough room.
 - **It does not handle money.** The reward is a label.
-- **Files that use Lean's `module` keyword have not been tested.**
 
 ## Tests
 
@@ -109,6 +130,6 @@ python3 -m unittest discover tests
 
 `tests/test_bounty.py` covers the rules about the bounty file and needs no Lean. Run the rest as an ordinary user, because the judge is not meant to run as root and its tests are skipped there. On Ubuntu 24.04 and later, `bubblewrap` may need `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`. Set `BOUNTYGATE_MATHLIB` to a built project that depends on Mathlib to include the Mathlib tests.
 
-Tested on Lean 4.37.1 with Mathlib 4.37.1. The Mathlib tests ran against its core tactic modules, not the whole library, so expect `vet` to be slower with `import Mathlib`.
+CI runs them on Lean 4.35.0, 4.37.0, 4.37.1 with Mathlib 4.37.1, and the latest stable release, which it also checks every week. The Mathlib tests use its core tactic modules, not the whole library, so expect `vet` to be slower with `import Mathlib`.
 
 Licensed under Apache 2.0.

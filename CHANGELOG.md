@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.3.0
+
+Bounties and reviews from 0.2.0 stay valid, with one exception: `check` refuses a statement whose file can run code of its own, unless `runs-code` was accepted when it was locked.
+
+### Forged reports
+
+- New warning `runs-code`. A Lean file can run code while it compiles, and in 0.2.0 that code could replace the whole report with one that has no findings. Now a separate pass reads the file first, without running any of it, and reports everything in it that could run code. That finding cannot be removed by the file.
+- Scanning, compiling and reporting each get their own folder, so code in the file cannot leave anything behind for the next step.
+
+### Reviews and payouts
+
+- `review --sign KEY` signs a review with an SSH key. With `--signers FILE`, `status` and `check` only count approvals signed by the people listed there.
+- `check --terms HASH` refuses a bounty whose terms are not the ones you published.
+- `status --json`, and `status` shows accepted findings with the reasons given for them.
+
+### Fixes
+
+- Two threads that vet for the first time at the same moment no longer break each other.
+- Files that use Lean's `module` keyword are tested, from vetting to judging.
+- CI covers Mathlib, and checks the latest stable Lean every week.
+
 ## 0.2.0
 
 Reviews recorded by 0.1.0 do not count any more, because they do not say which terms they approved. Review those bounties again. Fingerprints are unchanged, except for statements that contain a `by` proof.

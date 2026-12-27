@@ -4,6 +4,8 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+  schedule:
+    - cron: "23 5 * * 1"  # a new Lean release can break the tool without any change here
 
 permissions:
   contents: read
@@ -35,7 +37,11 @@ jobs:
       fail-fast: false
       matrix:
         # The oldest version for `vet`, the oldest for judging, and the one the README says was tested.
-        lean: ["4.35.0", "4.37.0", "4.37.1"]
+        # `stable` is whatever the latest release is.
+        lean: ["v4.35.0", "v4.37.0", "v4.37.1", "stable"]
+        include:
+          - lean: "v4.37.1"
+            mathlib: true
     steps:
       - uses: actions/checkout@v6
       - name: Install bubblewrap
@@ -47,13 +53,33 @@ jobs:
       - name: Install Lean
         run: |
           curl -sSfL https://github.com/leanprover/elan/releases/latest/download/elan-x86_64-unknown-linux-gnu.tar.gz | tar -xz -C "$RUNNER_TEMP"
-          "$RUNNER_TEMP/elan-init" -y --no-modify-path --default-toolchain leanprover/lean4:v${{ matrix.lean }}
+          "$RUNNER_TEMP/elan-init" -y --no-modify-path --default-toolchain leanprover/lean4:${{ matrix.lean }}
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
       - name: Run the installed command from another directory
         run: |
           pip install .
           cd "$RUNNER_TEMP"
           bountygate vet "$GITHUB_WORKSPACE/tests/problems/good.lean"
+      - name: Fetch the parts of Mathlib that the tests import
+        if: matrix.mathlib
+        env:
+          MATHLIB_NO_CACHE_ON_UPDATE: "1"  # do not download all of it
+          MODULES: Mathlib.Tactic.Linarith Mathlib.Tactic.NormNum Mathlib.Tactic.Positivity Mathlib.Tactic.Ring
+        run: |
+          mkdir "$RUNNER_TEMP/project"
+          cd "$RUNNER_TEMP/project"
+          echo "leanprover/lean4:${{ matrix.lean }}" > lean-toolchain
+          cat > lakefile.toml <<END
+          name = "project"
+          [[require]]
+          name = "mathlib"
+          git = "https://github.com/leanprover-community/mathlib4"
+          rev = "${{ matrix.lean }}"
+          END
+          lake update
+          lake exe cache get $MODULES
+          lake build $MODULES
+          echo "BOUNTYGATE_MATHLIB=$PWD" >> "$GITHUB_ENV"
       - name: Test
         env:
           BOUNTYGATE_REQUIRE_JUDGE: "1"

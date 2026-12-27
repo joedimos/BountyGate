@@ -73,6 +73,7 @@
         "properties": {
           "by": { "type": "string" }, "date": { "type": "string", "format": "date" }, "fingerprint": { "type": "string" },
           "terms": { "type": "string", "description": "Hash of the whole file except `title`, `reward` and `reviews`, as it was when the reviewer read it. A review without it, or with an old one, does not count." },
+          "signature": { "type": "string", "description": "SSH signature (`ssh-keygen -Y sign`, namespace `bountygate`) of the rest of this review as JSON with sorted keys and no spaces" },
           "verdict": { "enum": ["approve", "reject"] },
           "reads_as": { "type": "string", "description": "What the Lean says, in the reviewer's own words" }
         }

@@ -9,7 +9,7 @@ import re
 import shutil
 from pathlib import Path
 
-from . import lean
+from . import lean, signing
 
 SCHEMA = "bountygate/1"
 SCHEMA_FILE = Path(__file__).resolve().parent / "bounty.schema.json"
@@ -80,14 +80,26 @@ def save(path, data: dict):
         part.unlink(missing_ok=True)
 
 
+def canonical_json(value) -> str:
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
 def terms(bounty: dict) -> str:
     """Hash of everything that decides what must be proved and how it is judged.
 
     The fingerprint covers the statement alone. This also covers the allowed axioms, the Lean
     version, the findings and the reasons for accepting them. Reviews approve this hash."""
     frozen = {k: v for k, v in bounty.items() if k not in LABELS | {"reviews"}}
-    text = json.dumps(frozen, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-    return "sha256:" + hashlib.sha256(text.encode()).hexdigest()
+    return "sha256:" + hashlib.sha256(canonical_json(frozen).encode()).hexdigest()
+
+
+def signed_text(review: dict) -> str:
+    """What a reviewer signs: the whole review, which includes the terms."""
+    return canonical_json({k: v for k, v in review.items() if k != "signature"})
+
+
+def is_signed(review: dict, signers) -> bool:
+    return "signature" in review and signing.is_signed_by(signed_text(review), review["signature"], review["by"], signers)
 
 
 def is_hard_blocker(finding: dict) -> bool:
@@ -116,17 +128,24 @@ def content_problems(bounty: dict) -> list[str]:
     return out
 
 
-def problems(bounty: dict) -> list[str]:
-    """Why this bounty is not ready to publish. An empty list means it is."""
+def problems(bounty: dict, signers=None) -> list[str]:
+    """Why this bounty is not ready to publish. An empty list means it is.
+
+    With `signers`, an approval only counts if its reviewer signed it."""
+    if signers and not Path(signers).is_file():
+        raise lean.LeanError(f"there is no signers file at {signers}")
     out = content_problems(bounty)
     now = terms(bounty)
-    latest, stale = {}, 0
+    latest, stale, unsigned = {}, 0, 0
     for r in bounty["reviews"]:
         # An approval lapses when anything changes. A rejection of this statement stands until its author approves.
-        if r.get("terms") == now or (r["verdict"] == "reject" and r["fingerprint"] == bounty["fingerprint"]):
-            latest[" ".join(r["by"].split()).casefold()] = r
-        else:
+        rejects = r["verdict"] == "reject" and r["fingerprint"] == bounty["fingerprint"]
+        if not rejects and r.get("terms") != now:
             stale += 1
+        elif not rejects and signers and not is_signed(r, signers):
+            unsigned += 1
+        else:
+            latest[" ".join(r["by"].split()).casefold()] = r
     rejected = [r["by"] for r in latest.values() if r["verdict"] == "reject"]
     approved = [r for r in latest.values() if r["verdict"] == "approve"]
     if rejected:
@@ -134,7 +153,9 @@ def problems(bounty: dict) -> list[str]:
     missing = bounty["reviews_required"] - len(approved)
     if missing > 0:
         line = f"needs {count(missing, 'more approving review')}"
-        if stale:
-            line += f" (not counting {count(stale, 'review')} of different terms)"
+        ignored = [f"{count(n, 'review')} {why}" for n, why in
+                   ((stale, "of different terms"), (unsigned, "without a valid signature")) if n]
+        if ignored:
+            line += f" (not counting {' and '.join(ignored)})"
         out.append(line)
     return out

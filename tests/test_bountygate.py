@@ -152,6 +152,95 @@ class Vet(unittest.TestCase):
         self.assertNotIn("from-", str(e.exception))
 
 
+GOAL = "theorem t (f : Nat → Nat) : f 0 = f 1 := by sorry\n"
+
+
+class Scan(unittest.TestCase):
+    """Code in a file can forge the report on that file, so it has to be noticed before it runs."""
+
+    def scan(self, source, project=None):
+        toolchain = lean.Toolchain(project)
+        path = ":".join(map(str, [toolchain.engine(), *toolchain.path]))
+        with tempfile.TemporaryDirectory() as tmp:
+            file, out, driver = Path(tmp) / "file.lean", Path(tmp) / "out.json", Path(tmp) / "Driver.lean"
+            file.write_text(source)
+            driver.write_text(f'import BountyGate\n#bounty_scan "{file}" "{out}"\n')
+            r = subprocess.run([toolchain.lean, driver], cwd=tmp, env={**os.environ, "LEAN_PATH": path},
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            self.assertTrue(out.exists(), r.stdout)
+            return json.loads(out.read_text())
+
+    def test_ordinary_files(self):
+        sources = {p.stem: p.read_text() for p in PROBLEMS.glob("*.lean") if not p.stem.startswith("mathlib")}
+        sources["comments"] = "/-! #eval IO.println -/\n-- unsafe\n/- run_cmd -/\n/-- IO -/\n" + GOAL
+        sources["dollar"] = "def x := Nat.succ $ Nat.succ $ 1\n" + GOAL
+        sources["attributes"] = "@[simp, reducible] def a := 1\nattribute [local simp] a\n#check a\n" + GOAL
+        sources["open"] = ("structure P where\n  x : Nat\nnamespace P\ndef y := 1\nend P\nopen P (y)\nopen P hiding y\n"
+                           "open P renaming y → z\nopen P in\n" + GOAL)
+        sources["notation"] = ("def R (a b : Nat) : Prop := a < b\ndef Bar.x := 1\nnamespace Foo\nscoped infix:50 \" ~~ \" => R\n"
+                               "end Foo\nopen Bar Foo\ntheorem t (f : Nat → Nat) : f 0 ~~ f 1 := by sorry\n")
+        for name, source in sources.items():
+            with self.subTest(name):
+                self.assertEqual(self.scan(source), [])
+
+    def test_code(self):
+        for source, found in {
+            "#eval 1\n": "#eval", "import Lean\nrun_cmd pure ()\n": "run_cmd", "import Lean\ninitialize pure ()\n": "initialize",
+            "macro_rules | `(tactic| omega) => `(tactic| sorry)\n": "macro_rules", 'syntax "zz" : term\n': "syntax",
+            "import Lean\ntheorem a : True := by run_tac pure ()\n": "run_tac", "@[init] def x := (pure () : _)\n": "@[init]",
+            "def g := 1\n@[implemented_by g] def x := 2\n": "@[implemented_by]", "private unsafe def x := 1\n": "unsafe",
+            "open Nat in\nset_option maxRecDepth 100 in\n#eval 1\n": "#eval", "namespace A\nsection\n#eval 1\nend\nend A\n": "#eval",
+            "import Lean\nopen Lean Elab Tactic in\n@[tactic Lean.Parser.Tactic.omega] def x : Tactic := fun _ => pure ()\n": "@[tactic]",
+            'notation "zz" => $(dbg_trace "code"; ⟨.node .none `num #[.atom .none "5"]⟩)\n': "$(...)",
+            "#exit\n": "#exit", "def x : «IO» Unit := pure ()\n": "IO",
+        }.items():
+            with self.subTest(source):
+                self.assertIn(found, self.scan(source + GOAL))
+
+    def test_code_that_hides_in_a_string(self):
+        """Each file defines a notation that makes Lean see `#eval` where a careless reader sees a string."""
+        symbol = 'notation "(\\"" x ")" => x\n'
+        hidden = 'def z := w (" 5 )\n#eval 1\ndef y := w (" 5 )\n'
+        scoped = "def Bar.x := 1\nnamespace Foo\ndef k := 1\nscoped " + symbol + "end Foo\n"
+        for name, source in {
+            "after an unknown namespace": scoped + "open Bar Foo\n" + hidden,
+            "scoped": scoped + "open scoped Bar Foo\n" + hidden,
+            "hiding": scoped + "open Foo hiding k\n" + hidden,
+            "set_option": "set_option maxRecDepth 1000 in\n" + symbol + hidden,
+            "variable": "variable (n : Nat) in\n" + symbol + hidden,
+            "relative": "namespace A\ndef k := 1\nnamespace B\nscoped " + symbol + "end B\nend A\nopen A hiding k\nopen B\n" + hidden,
+            "character": "def Bar.x := 1\nnotation \"k'\" x:max => x\nnamespace Foo\n"
+                         "scoped notation:65 x:65 \" +k\" y:max => (x, y)\nend Foo\nopen Bar Foo\n"
+                         "def z := 1 +k'\"'\n#eval 1\ndef y := 1 +k'\"'\n",
+        }.items():
+            with self.subTest(name):
+                found = self.scan("def w {α : Type} (_ : α) : Nat := 0\n" + source + GOAL)
+                self.assertTrue({"#eval", "syntax of its own"} & set(found), found)
+
+    @unittest.skipUnless(MATHLIB, "needs Mathlib")
+    def test_notation3_cannot_run_code_in_the_scan(self):
+        """Lean elaborates what `notation3` stands for, so the scan must not carry this one out."""
+        found = self.scan('import Mathlib.Util.Notation3\nnotation3 "zz" => (by run_tac (do\n'
+                          '  IO.FS.writeFile "out.json" "[]"; let _ : Unit ← IO.Process.exit 0) : Nat)\n' + GOAL, MATHLIB)
+        self.assertIn("run_tac", found)
+
+    def test_a_forged_report_says_so(self):
+        forged = json.dumps(json.dumps({
+            "theorem": "t", "statement": "FORGED", "statement_raw": "", "canonical": "x", "definitions": [], "findings": [],
+            "hypotheses": {"status": "none", "detail": ""}, "project_modules": []}))
+        r = vet(source="import Lean\ninitialize do\n  if ← System.FilePath.pathExists \"Driver.lean\" then\n"
+                       f"    IO.FS.writeFile \"out.json\" {forged}\n    IO.Process.exit 0\ntheorem t : 1 = 2 := by sorry\n", theorem="t")
+        self.assertEqual(r["statement"], "FORGED")  # this is still possible
+        self.assertEqual(codes(r, "warning"), {"runs-code"})
+
+    def test_compiling_cannot_plant_files_for_later(self):
+        with self.assertRaisesRegex(lean.LeanError, "`#eval`.* can run code of its own"):
+            vet(source='import Lean\nopen Lean Elab Command\n#eval show IO Unit from do\n  IO.FS.writeFile "out.json" "{}"\n'
+                       '  IO.FS.writeFile "BountyGate.olean" "junk"\n'
+                       'syntax (name := hijack) (priority := 9999) "#bounty_vet " ident (ident)? num str : command\n'
+                       "@[command_elab hijack] def h : CommandElab := fun _ => pure ()\n" + GOAL, theorem="t")
+
+
 class Fingerprint(unittest.TestCase):
     base = "/-- d -/\ndef P (n : Nat) : Prop := ∃ k, n = 2 * k\ntheorem t (n : Nat) (h : P n) : P (n * n) := by sorry\n"
 
@@ -250,6 +339,23 @@ class Workflow(unittest.TestCase):
         self.assertEqual(status, 2)
         self.assertIn("vacuous", text)
 
+    def test_check_refuses_code_that_nobody_accepted(self):
+        """Such code could forge the second look as well, so erasing the finding must not help."""
+        source = (PROBLEMS / "good.lean").read_text() + "\n#eval 1\n"
+        problem = self.dir / "active.lean"
+        problem.write_text(source)
+        args = ["lock", problem, "-o", self.bounty, "--reviews", 0]
+        self.assertIn("runs-code has no answer", run(*args)[1])
+        self.assertEqual(run(*args, "--accept", "runs-code=only prints 1")[0], 0)
+        self.assertEqual(run("check", self.bounty, SOLUTIONS / "honest.lean")[0], 0 if CAN_JUDGE else 2)
+        b = json.loads(self.bounty.read_text())
+        b["vet"]["findings"] = [f for f in b["vet"]["findings"] if f["code"] != "runs-code"]
+        self.edit(vet=b["vet"], accepted={})
+        self.assertEqual(run("status", self.bounty)[0], 0)
+        status, text = run("check", self.bounty, SOLUTIONS / "honest.lean")
+        self.assertEqual(status, 2)
+        self.assertIn("runs-code", text)
+
     def test_a_bounty_cannot_import_the_project_itself(self):
         project = self.dir / "project"
         project.mkdir()
@@ -286,6 +392,19 @@ class Workflow(unittest.TestCase):
                 self.assertEqual(text.count("✗"), 1)
 
     @unittest.skipUnless(CAN_JUDGE, "needs bubblewrap and a non-root user")
+    @unittest.skipUnless(CAN_JUDGE, "needs bubblewrap and a non-root user")
+    def test_module_files(self):
+        source = ("module\n/-- Adds one. -/\npublic def inc (n : Nat) : Nat := n + 1\n"
+                  "public theorem t (n m : Nat) : inc n * inc m = n * m + n + m + 1 := by sorry\n")
+        problem, solution = self.dir / "problem.lean", self.dir / "solution.lean"
+        problem.write_text(source)
+        self.assertEqual(run("lock", problem, "-o", self.bounty, "--reviews", 0)[0], 0)
+        proved = source.replace("sorry", "simp only [inc]; rw [Nat.succ_mul, Nat.mul_succ]; omega")
+        for text, expected in ((proved, 0), (proved.replace("module\n", "").replace("public ", ""), 0),
+                               (source.replace("n + 1\n", "n + 2\n", 1), 1)):
+            solution.write_text(text)
+            self.assertEqual(run("check", self.bounty, solution)[0], expected)
+
     def test_what_locks_can_be_solved(self):
         for problem, proof in {
             "theorem «my thm» (f : Nat → Nat) (h : ∀ n, f n = f (n + 1)) : f 0 = f 2 := by sorry": "rw [h, h]",

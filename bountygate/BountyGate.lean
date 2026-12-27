@@ -3,7 +3,8 @@ BountyGate: vet a Lean statement before anyone is paid to prove it.
 Released under the Apache 2.0 license.
 
 This file only imports `Lean`, so it can be compiled against any project's toolchain.
-It adds one command, `#bounty_vet`, which writes a JSON report.
+It adds two commands, which write JSON: `#bounty_scan` reads a source file without running
+it, and `#bounty_vet` reports on the compiled file.
 
 Every "vacuous", "trivial" and "false" verdict is backed by a proof term that the
 kernel has accepted. If no such proof is found, the report says "unknown", not "fine".
@@ -403,7 +404,7 @@ def vet (chal thm : Name) (budget : Nat) : MetaM Json := do
   let unportable := (closure.push thm).filter (isUnportable chal) |>.map fun n => (privateToUserName? n).getD n
   for n in unportable do
     unless unportable.any (fun m => m != n && m.isPrefixOf n) do
-      fs := fs.push { code := "unportable-name", severity := "blocker", message := s!"`{n}` is private or has no name of its own, so no submission can match this statement and nobody could be paid", detail := "remove `private`, or give the instance a name" }
+      fs := fs.push { code := "unportable-name", severity := "blocker", message := s!"`{n}` is private or has no name of its own, so no submission can match this statement and nobody could be paid", detail := "remove `private` (or add `public`, in a `module`), or give the instance a name" }
 
   -- 2. Shape of the statement
   let (needsWitness, constrained, unused, conclFalse, vacuity, expected, goal) ← forallTelescope ty fun xs concl => do
@@ -564,6 +565,152 @@ def vet (chal thm : Name) (budget : Nat) : MetaM Json := do
     ("definitions", Json.arr defs),
     ("project_modules", toJson otherModules.toList.eraseDups),
     ("findings", toJson fs)]
+
+/-! ### Can the file run code of its own?
+
+Lean files can run code while they compile and again when they are imported, and such code can
+forge the report above. So this part never compiles or imports the file. It parses the source with
+the syntax of the file's imports, and lists everything that is not known to be harmless. -/
+
+/-- Commands that declare or print something and run nothing that the file defines. -/
+def plainCommands : List Name := [
+  ``Parser.Command.declaration, ``Parser.Command.mutual, ``Parser.Command.in, ``Parser.Command.deriving,
+  ``Parser.Command.section, ``Parser.Command.namespace, ``Parser.Command.end, ``Parser.Command.open,
+  ``Parser.Command.export, ``Parser.Command.variable, ``Parser.Command.universe, ``Parser.Command.include,
+  ``Parser.Command.omit, ``Parser.Command.set_option, ``Parser.Command.attribute, ``Parser.Command.notation,
+  ``Parser.Command.mixfix, ``Parser.Command.moduleDoc, ``Parser.Command.addDocString, ``Parser.Command.check,
+  ``Parser.Command.synth, ``Parser.Command.print, ``Parser.Command.printAxioms, ``Parser.Command.eoi,
+  ``Parser.Command.assertNotExists, ``Parser.Command.assertNotImported,
+  `lemma, `Batteries.Tactic.Lemma.lemmaCmd, `Batteries.Tactic.Alias.alias, `Batteries.Tactic.Alias.aliasLR,
+  `Mathlib.Notation3.notation3]
+
+def notationCommands : List Name := [
+  ``Parser.Command.notation, ``Parser.Command.mixfix, `Mathlib.Notation3.notation3]
+
+/-- What to carry out for `cmd`, so that the rest of the file is parsed as Lean will parse it.
+
+The scan never gets here with a command that contains active parts, because `notation3` elaborates
+its right-hand side and would run them. Declarations do not belong here for the same reason. The scan does not know the file's definitions, so `open A B` could stop at an `A` that comes from a
+`structure` and leave the notation of `B` inactive. That is why this opens them one at a time. -/
+partial def parsingSteps (cmd : Syntax) : List Syntax :=
+  let openOne (ns : Syntax) : Syntax := Unhygienic.run `(command| open $(⟨ns⟩):ident)
+  let openScoped (ns : Syntax) : Syntax := Unhygienic.run `(command| open scoped $(⟨ns⟩):ident)
+  if cmd.isOfKind ``Parser.Command.open then
+    let decl := cmd[1]
+    if decl.isOfKind ``Parser.Command.openSimple then decl[0].getArgs.toList.map openOne
+    else if decl.isOfKind ``Parser.Command.openScoped then decl[1].getArgs.toList.map openScoped
+    else if decl.isOfKind ``Parser.Command.openOnly then []
+    else [openOne decl[0]]
+  else if cmd.isOfKind ``Parser.Command.in then
+    let before := [``Parser.Command.open, ``Parser.Command.set_option]
+    if before.contains cmd[0].getKind && definesNotation cmd[2] && !(parsingSteps cmd[2]).isEmpty then [cmd] else []
+  else if [``Parser.Command.section, ``Parser.Command.namespace, ``Parser.Command.end, ``Parser.Command.set_option].contains
+      cmd.getKind || definesNotation cmd then [cmd]
+  else []
+where
+  definesNotation (cmd : Syntax) : Bool :=
+    if cmd.isOfKind ``Parser.Command.in then definesNotation cmd[2] else notationCommands.contains cmd.getKind
+
+/-- A second line of defence. With a symbol like `("`, a mistake above could make Lean and the scan
+disagree on where a string ends, and code could hide in what looks like one. -/
+def confusesText (cmd : Syntax) : Bool :=
+  (cmd.find? fun x =>
+    match x.isStrLit? with
+    | some symbol => ["\"", "--", "/-", "«"].any fun mark => (symbol.splitOn mark).length > 1
+    | none => false).isSome
+
+/-- Attributes that do not hand a definition to Lean as part of a tactic, an elaborator or compiled code. -/
+def plainAttributes : List String := [
+  "simp", "ext", "instance", "reducible", "irreducible", "semireducible", "inline", "always_inline", "noinline",
+  "specialize", "class", "default_instance", "elab_as_elim", "refl", "symm", "trans", "congr", "coe", "norm_cast",
+  "push_cast", "simps", "simps!", "to_additive", "to_dual", "deprecated", "nolint", "match_pattern", "grind", "gcongr",
+  "mono", "expose", "mk_iff", "instance_reducible", "induction_eliminator", "cases_eliminator"]
+
+/-- Keywords that run code from inside a term or a proof, or that replace a definition's code. -/
+def activeKeywords : List String := ["by_elab", "run_tac", "eval%", "include_str", "unsafe", "tactic"]
+
+/-- Code that reads or writes files, or that builds syntax, nearly always names one of these. -/
+def activeNames : List String := ["IO", "BaseIO", "EIO", "FS", "Lean", "Lake"]
+
+/-- `$(...)`. In a notation, Lean copies it into the macro that it generates, and so runs it. -/
+def isSplice (x : Syntax) : Bool :=
+  match x.getKind with
+  | .str _ s => s.startsWith "antiquot"
+  | _ => false
+
+/-- The word that a command or an attribute starts with, after any docstring and modifiers. -/
+partial def firstWord? : Syntax → Option String
+  | .atom _ w => some w.trimAscii.toString
+  | .ident _ _ n _ => some (toString n)
+  | .node _ k args =>
+    if k == ``Parser.Command.declModifiers || k == ``Parser.Command.docComment || k == ``Parser.Term.attrKind then none
+    else args.findSome? firstWord?
+  | .missing => none
+
+def firstWord (stx : Syntax) : String := (firstWord? stx).getD (toString stx.getKind)
+
+partial def activeParts (cmd : Syntax) : Array String := Id.run do
+  let mut out := #[]
+  if !plainCommands.contains cmd.getKind then out := out.push (firstWord cmd)
+  if cmd.isOfKind ``Parser.Command.in then
+    out := out ++ activeParts cmd[0] ++ activeParts cmd[2]
+  if cmd.isOfKind ``Parser.Command.moduleDoc then return out
+  if parsingSteps.definesNotation cmd then
+    if (parsingSteps cmd).isEmpty then out := out.push "syntax of its own"
+    if confusesText cmd then out := out.push "a notation that contains a quote or a comment sign"
+  for x in cmd.topDown do
+    if x.isOfKind ``Parser.Term.attrInstance then
+      let name := firstWord x[1]
+      unless plainAttributes.contains name do out := out.push s!"@[{name}]"
+    if isSplice x then out := out.push "$(...)"
+    match x with
+    | .atom _ w => if activeKeywords.contains w.trimAscii.toString then out := out.push w.trimAscii.toString
+    | .ident _ _ n _ =>
+      for part in n.components do
+        if activeNames.contains part.toString then out := out.push part.toString
+    | _ => pure ()
+  return out
+
+partial def scan (path : String) : IO (Array String) := do
+  let input ← IO.FS.readFile path
+  let ictx := Parser.mkInputContext input "file"
+  let (header, start, messages) ← Parser.parseHeader ictx
+  let (env, messages) ← processHeader header {} messages ictx
+  for m in messages.toList do
+    if m.severity == .error then throw <| IO.userError (← m.data.toString)
+  let ctx : Command.Context := { fileName := "file", fileMap := ictx.fileMap, snap? := none, cancelTk? := none }
+  let rec go (state : Command.State) (at_ : Parser.ModuleParserState) (out : Array String) : IO (Array String) := do
+    let scope := state.scopes.head!
+    let (cmd, next, errors) := Parser.parseCommand ictx
+      { env := state.env, options := scope.opts, currNamespace := scope.currNamespace, openDecls := scope.openDecls } at_ {}
+    -- What cannot be parsed uses syntax that the file defines, so nothing after it can be trusted either.
+    if errors.hasErrors then return out.push "syntax of its own"
+    let active := activeParts cmd
+    let out := out ++ active
+    if Parser.isTerminalCommand cmd then return out
+    let steps := parsingSteps cmd
+    -- Carrying this command out could run code here, and without it the rest cannot be read. One finding is enough.
+    if !active.isEmpty && !steps.isEmpty then return out
+    let mut state := state
+    for step in steps do
+      if let .ok (_, after) ← ((Command.elabCommand step).run ctx |>.run state).toIO' then state := after
+    go state next out
+  let found ← go (Command.mkState env {} {}) start #[]
+  return found.toList.eraseDups.toArray
+
+/-- The file's imports need their initializers, or their syntax is missing. The file itself is never imported. -/
+unsafe def scanWithImportsUnsafe (path : String) : IO (Array String) := do
+  enableInitializersExecution
+  scan path
+
+@[implemented_by scanWithImportsUnsafe]
+opaque scanWithImports (path : String) : IO (Array String)
+
+/-- `#bounty_scan "in.lean" "out.json"` -/
+elab "#bounty_scan " file:str out:str : command => do
+  IO.FS.writeFile out.getString (toJson (← scanWithImports file.getString)).compress
+  -- The scan registered the imports' extensions, which this file's own environment does not have. Stop here.
+  IO.Process.exit 0
 
 /-- `#bounty_vet Module theorem budget "out.json"`. The theorem may be left out if it is clear. -/
 elab "#bounty_vet " m:ident t:(ident)? b:num out:str : command => liftTermElabM do

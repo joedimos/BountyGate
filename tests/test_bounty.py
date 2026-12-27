@@ -5,6 +5,8 @@ import copy
 import hashlib
 import io
 import json
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -13,7 +15,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from bountygate import bounty, cli, lean  # noqa: E402
+from bountygate import bounty, cli, lean, signing  # noqa: E402
 
 SOURCE = "theorem t (f : Nat → Nat) : f 0 = f 1 := by sorry\n"
 FINGERPRINT = "sha256:" + "ab" * 32
@@ -84,6 +86,74 @@ class Reviews(unittest.TestCase):
         self.assertIn("needs 1 more", bounty.problems(b)[0])
 
 
+@unittest.skipUnless(shutil.which("ssh-keygen"), "needs ssh-keygen")
+class Signatures(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.dir = Path(folder.name)
+        lines = []
+        for who in ("ada", "emil", "mallory"):
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "", "-f", str(self.dir / who)], check=True)
+            if who != "mallory":
+                lines.append(f"{who}@example.com {(self.dir / f'{who}.pub').read_text()}")
+        self.signers = self.dir / "signers"
+        self.signers.write_text("".join(lines))
+        self.path = self.dir / "b.json"
+        bounty.save(self.path, example())
+
+    def review(self, by, key=None, *extra):
+        args = ["review", self.path, "--by", by, "--approve", "--reads-as", "f is the same at 0 and 1", *extra]
+        return run(*args, *(["--sign", self.dir / key] if key else []))
+
+    def status(self):
+        return run("status", self.path, "--signers", self.signers)
+
+    def test_signed_approvals_count(self):
+        self.assertEqual(self.review("ada@example.com", "ada")[0], 1)
+        self.assertEqual(self.review("emil@example.com", "emil", "--signers", self.signers)[0], 0)
+        self.assertEqual(self.status()[0], 0)
+
+    def test_unsigned_and_borrowed_approvals_do_not(self):
+        self.review("ada@example.com", "ada")
+        self.review("emil@example.com")
+        self.review("emil@example.com", "mallory")  # not Emil's key
+        self.review("mallory@example.com", "mallory")  # not a reviewer
+        status, text = self.status()
+        self.assertEqual(status, 1)
+        self.assertIn("needs 1 more approving review (not counting 3 reviews without a valid signature)", text)
+        self.assertEqual(run("status", self.path)[0], 0)  # without --signers, names are taken at face value
+
+    def test_a_signature_covers_the_review_and_the_terms(self):
+        self.review("ada@example.com", "ada")
+        self.review("emil@example.com", "emil")
+        good = bounty.load(self.path)
+        for i, change in enumerate(({"reads_as": "something else"}, {"date": "2020-01-01"}, {"by": "ada@example.com"})):
+            with self.subTest(change):
+                b = copy.deepcopy(good)
+                b["reviews"][1].update(change)
+                self.assertEqual(len(bounty.problems(b, self.signers)), 1)
+        # Moving old approvals to new terms means changing what was signed.
+        b = {**copy.deepcopy(good), "permitted_axioms": ["propext"]}
+        for r in b["reviews"]:
+            r["terms"] = bounty.terms(b)
+        self.assertEqual(bounty.problems(b), [])
+        self.assertIn("without a valid signature", bounty.problems(b, self.signers)[0])
+
+    def test_unsigned_approval_does_not_clear_a_rejection(self):
+        self.review("ada@example.com", "ada")
+        self.review("emil@example.com", "emil")
+        run("review", self.path, "--by", "ada@example.com", "--reject", "--reads-as", "this is not what we meant")
+        self.review("ada@example.com")
+        self.assertIn("rejected by ada@example.com", self.status()[1])
+
+    def test_missing_files_are_errors(self):
+        self.assertEqual(run("status", self.path, "--signers", self.dir / "nobody")[0], 2)
+        self.assertEqual(self.review("ada@example.com", "nokey")[0], 2)
+        with self.assertRaises(lean.LeanError):
+            signing.sign("text", self.signers)
+
+
 class Files(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -112,6 +182,22 @@ class Files(unittest.TestCase):
                     status, output = run(*command)
                     self.assertEqual(status, 2)
                     self.assertNotIn("Traceback", output)
+
+    def test_published_terms(self):
+        b = review(review(example(), "Ada"), "Emil")
+        bounty.save(self.path, b)
+        status, text = run("check", self.path, self.path, "--terms", "sha256:" + "0" * 64)
+        self.assertEqual(status, 2)
+        self.assertIn("not the terms that were published", text)
+        with mock.patch.object(lean, "vet", side_effect=lean.LeanError("got as far as vetting")):
+            self.assertIn("got as far", run("check", self.path, self.path, "--terms", bounty.terms(b))[1])
+
+    def test_status_as_json(self):
+        bounty.save(self.path, review(example(accepted={"trivial": "a warm-up"}), "Ada"))
+        self.assertIn('accepted trivial: "a warm-up"', run("status", self.path)[1])
+        status, text = run("status", self.path, "--json")
+        self.assertEqual(status, 1)
+        self.assertEqual(json.loads(text)["problems"], ["needs 1 more approving review"])
 
     def test_not_utf8(self):
         self.path.write_bytes(b"\xff\xfe")
