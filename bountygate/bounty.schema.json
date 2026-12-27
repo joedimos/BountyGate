@@ -1,0 +1,79 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "bountygate/1",
+  "description": "A Lean statement frozen for a bounty, with the evidence that it was vetted.",
+  "type": "object",
+  "required": ["schema", "id", "theorem", "fingerprint", "source", "source_sha256", "environment",
+               "permitted_axioms", "vet", "accepted", "reviews_required", "reviews"],
+  "properties": {
+    "schema": { "const": "bountygate/1" },
+    "id": { "type": "string", "pattern": "^bg-[0-9a-f]{12}$" },
+    "title": { "type": "string" },
+    "created": { "type": "string", "format": "date" },
+    "reward": {
+      "type": ["object", "null"],
+      "required": ["amount", "currency"],
+      "properties": { "amount": { "type": "number", "minimum": 0 }, "currency": { "type": "string" } }
+    },
+    "theorem": { "type": "string", "description": "Full name of the theorem to prove" },
+    "statement": { "type": "string", "description": "The statement as Lean prints it" },
+    "statement_raw": { "type": "string", "description": "The same statement with notation switched off" },
+    "fingerprint": {
+      "type": "string", "pattern": "^sha256:[0-9a-f]{64}$",
+      "description": "Hash of the elaborated statement and of every definition from the file that it depends on. Unchanged by formatting, comments, the theorem's name, or the names of bound variables."
+    },
+    "source": { "type": "string", "description": "The complete Lean file" },
+    "source_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "environment": {
+      "type": "object",
+      "required": ["lean", "packages"],
+      "properties": {
+        "lean": { "type": "string" },
+        "packages": { "type": "array", "items": { "type": "object", "required": ["name"] } }
+      }
+    },
+    "permitted_axioms": { "type": "array", "items": { "type": "string" } },
+    "definitions": {
+      "type": "array",
+      "description": "Definitions in the file that a reader has to understand and trust",
+      "items": {
+        "type": "object",
+        "required": ["name", "kind", "type", "doc"],
+        "properties": { "name": { "type": "string" }, "kind": { "type": "string" }, "type": { "type": "string" }, "doc": { "type": "string" } }
+      }
+    },
+    "vet": {
+      "type": "object",
+      "required": ["tool", "hypotheses", "findings"],
+      "properties": {
+        "tool": { "type": "string" },
+        "hypotheses": {
+          "type": "object",
+          "properties": { "status": { "enum": ["none", "satisfiable", "unknown", "contradictory"] }, "detail": { "type": "string" } }
+        },
+        "findings": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["code", "severity", "message"],
+            "properties": { "code": { "type": "string" }, "severity": { "enum": ["blocker", "warning", "info"] }, "message": { "type": "string" }, "detail": { "type": "string" } }
+          }
+        }
+      }
+    },
+    "accepted": { "type": "object", "description": "Finding code to the author's reason for accepting it", "additionalProperties": { "type": "string", "minLength": 1 } },
+    "reviews_required": { "type": "integer", "minimum": 0 },
+    "reviews": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["by", "date", "fingerprint", "verdict", "reads_as"],
+        "properties": {
+          "by": { "type": "string" }, "date": { "type": "string", "format": "date" }, "fingerprint": { "type": "string" },
+          "verdict": { "enum": ["approve", "reject"] },
+          "reads_as": { "type": "string", "description": "What the Lean says, in the reviewer's own words" }
+        }
+      }
+    }
+  }
+}

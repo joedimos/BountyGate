@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bountygate"
+version = "0.1.0"
+description = "Vet a Lean statement before anyone is paid to prove it"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+
+[project.scripts]
+bountygate = "bountygate.cli:main"
+
+[tool.setuptools]
+packages = ["bountygate"]
+
+[tool.setuptools.package-data]
+bountygate = ["BountyGate.lean", "bounty.schema.json"]
