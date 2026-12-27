@@ -141,11 +141,26 @@ class Judge(unittest.TestCase):
         self.assertFalse(self.verdict(ok, code=1)["accepted"])
         self.assertFalse(self.verdict(ok.replace("accepted", "failure"))["accepted"])
 
+    def test_reads_the_reports_of_old_and_new_judges(self):
+        failure = {"output": {"str": {"string": "Const does not match"}}, "judgement": "failure"}
+        for compared in (failure, {"comparator": failure}):  # up to Lean 4.37, and from 4.38
+            skipped = {"Lean default": {"output": {"str": {"string": ""}}, "judgement": "skipped"}}
+            r = self.verdict(json.dumps({"judgement": "failure", "sandboxed": True, "report": {
+                "compare_statements": compared, "kernel_reports": skipped}}), code=1)
+            self.assertEqual([(x["step"], x["detail"]) for x in r["reasons"]], [("compare_statements", "Const does not match")])
+            self.assertEqual(r["kernels"], [])
+
     def test_no_report_is_an_error(self):
         ok = json.dumps({"judgement": "accepted"})
         for text in ("", "[]", "oops", ok + ok, "stray " + ok):
             with self.subTest(text), self.assertRaises(lean.LeanError):
                 self.verdict(text)
+
+    def test_versions_without_a_usable_judge(self):
+        for version, usable in {"4.35.0": False, "4.36.0": False, "4.37.0-rc1": True, "4.40.1": True, "5.0.0": True}.items():
+            self.assertEqual(lean.can_judge(version), usable, version)
+        with self.assertRaisesRegex(lean.LeanError, "4.37 or later"):
+            lean.compare(example(environment={"lean": "4.36.0", "packages": []}), "")
 
     def test_dependencies_must_be_rebuildable(self):
         packages = [{"name": "mine", "type": "path"}]

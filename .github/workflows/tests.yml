@@ -34,8 +34,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The oldest version the README promises, and the one it says was tested.
-        lean: ["4.35.0", "4.37.1"]
+        # The oldest version for `vet`, the oldest for judging, and the one the README says was tested.
+        lean: ["4.35.0", "4.37.0", "4.37.1"]
     steps:
       - uses: actions/checkout@v6
       - name: Install bubblewrap

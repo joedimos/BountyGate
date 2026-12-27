@@ -170,6 +170,7 @@ class Fingerprint(unittest.TestCase):
         self.assertNotEqual(self.fp(self.base), self.fp(self.base.replace("P (n * n)", "P (n + n)")))
 
 
+@unittest.skipUnless(lean.can_judge(lean.Toolchain().number), "this version of Lean has no judge that bountygate can use")
 class Workflow(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp())

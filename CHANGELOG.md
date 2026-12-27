@@ -15,6 +15,7 @@ Reviews recorded by 0.1.0 do not count any more, because they do not say which t
 
 - New blocker `unportable-name` for `private` definitions and unnamed instances. The judge rejects every submission for these.
 - `lock` refuses statements that import the project's own files, and dependencies that are local paths.
+- `lock` and `check` need Lean 4.37. The documentation said 4.35, but the judge in 4.35 and 4.36 has no JSON report, so `check` could not accept any proof there.
 
 ### Vetting
 
@@ -23,7 +24,7 @@ Reviews recorded by 0.1.0 do not count any more, because they do not say which t
 - Code in a vetted file can no longer read home directories or environment variables, and there is a warning when there is no sandbox.
 - For a statement that ends in `False`, `no-witness` no longer asks for a counterexample to the statement.
 - Renaming a theorem no longer changes its fingerprint when the statement contains a `by` proof.
-- Works with Lean 4.38.0-rc2, which has a new kind of literal.
+- Works with Lean 4.38.0-rc2, which has a new kind of literal and a different judge report.
 
 ### Files
 

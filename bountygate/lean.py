@@ -15,6 +15,8 @@ HERE = Path(__file__).resolve().parent
 ENGINE = HERE / "BountyGate.lean"
 CHALLENGE = "BountyChallenge"
 STANDARD_AXIOMS = ["propext", "Quot.sound", "Classical.choice"]
+# The first version whose `lake comparator` can print the JSON report that `compare` reads.
+FIRST_JUDGE = (4, 37)
 
 
 class LeanError(Exception):
@@ -46,6 +48,17 @@ def check_axioms(names) -> list[str]:
         if check_name(name).replace("«", "").replace("»", "") == "sorryAx":
             raise LeanError("`sorryAx` cannot be a permitted axiom: it would accept `sorry` as a proof")
     return list(names)
+
+
+def can_judge(version: str) -> bool:
+    found = re.match(r"(\d+)\.(\d+)", version)
+    return bool(found) and tuple(map(int, found.groups())) >= FIRST_JUDGE
+
+
+def check_judge(version: str):
+    if not can_judge(version):
+        raise LeanError(f"proofs can only be judged with Lean {'.'.join(map(str, FIRST_JUDGE))} or later, "
+                        f"and this statement uses {version}")
 
 
 class Toolchain:
@@ -250,6 +263,12 @@ STEPS = {
 }
 
 
+def _results(node) -> list[dict]:
+    """A step has one result, or one for each checker that ran. Which steps have several depends on the Lean version."""
+    parts = [node] if "judgement" in node else node.values()
+    return [p for p in parts if isinstance(p, dict)]
+
+
 def _flatten(node) -> str:
     if isinstance(node, str):
         return node
@@ -260,6 +279,7 @@ def _flatten(node) -> str:
 
 def compare(bounty: dict, solution: str, project=None, paranoid=False, no_sandbox=False, timeout=3600) -> dict:
     """Judge a submission with Lean's own `lake comparator`."""
+    check_judge(bounty["environment"]["lean"])
     with tempfile.TemporaryDirectory(prefix="bountygate-check-") as tmp:
         folder = Path(tmp) / "project"
         write_judging_project(bounty, solution, folder, project)
@@ -281,9 +301,8 @@ def compare(bounty: dict, solution: str, project=None, paranoid=False, no_sandbo
         node = report.get("report", {}).get(step)
         if not node:
             continue
-        parts = node.values() if step == "kernel_reports" else [node]
-        for part in parts:
-            if isinstance(part, dict) and part.get("judgement") == "failure":
+        for part in _results(node):
+            if part.get("judgement") == "failure":
                 reasons.append({"step": step, "message": text, "detail": _flatten(part.get("output", {})).strip()})
     # Both signals have to agree, so stray output alone can never look like a pass.
     accepted = report.get("judgement") == "accepted" and out.returncode == 0
@@ -292,6 +311,7 @@ def compare(bounty: dict, solution: str, project=None, paranoid=False, no_sandbo
     return {
         "accepted": accepted,
         "sandboxed": bool(report.get("sandboxed")),
-        "kernels": sorted(report.get("report", {}).get("kernel_reports", {})),
+        "kernels": sorted(k for k, v in report.get("report", {}).get("kernel_reports", {}).items()
+                          if v.get("judgement") == "success"),
         "reasons": reasons,
     }

@@ -16,7 +16,7 @@ BLOCKED: 1 problem to fix
 
 ## Install
 
-You need Python 3.9+ and [Lean](https://lean-lang.org/install/) 4.35 or later. Judging proofs also needs Linux, `bubblewrap` and an ordinary (non-root) user.
+You need Python 3.9+ and [Lean](https://lean-lang.org/install/). `vet` works with Lean 4.35 or later. `lock` and `check` need 4.37 or later, because older versions have no judge that the tool can read. `check` also needs Linux, `bubblewrap` and an ordinary (non-root) user.
 
 ```
 pip install .

@@ -89,6 +89,7 @@ def cmd_lock(a) -> int:
     r = lean.vet(source, a.theorem, a.project, a.budget, a.timeout, dependencies_only=True)
     warn_if_open(r)
     lean.check_packages(r["environment"]["packages"])
+    lean.check_judge(r["environment"]["lean"])
     unknown = set(accepted) - {f["code"] for f in r["findings"]}
     if unknown:
         raise lean.LeanError("--accept names findings that were not reported: " + ", ".join(sorted(unknown)))
