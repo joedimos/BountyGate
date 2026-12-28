@@ -8,15 +8,17 @@ import datetime as dt
 import hashlib
 import json
 import math
+import os
 import re
 import sys
 import traceback
 from pathlib import Path
 
-from . import __version__, batch, lean, limits, opinion, signing
+from . import __version__, batch, lean, limits, opinion, signing, submissions
 from .bounty import (
     SCHEMA,
     alone,
+    canonical_json,
     content_problems,
     count,
     is_hard_blocker,
@@ -195,7 +197,16 @@ def refuse_to_replace(a):
 def cmd_lock(a) -> int:
     refuse_to_replace(a)
     accepted = parse_accept(a.accept)
-    informal = {"informal": text_or_file(a.informal)} if a.informal else {}
+    optional = {}
+    if a.informal:
+        optional["informal"] = text_or_file(a.informal)
+    if a.deadline:
+        end = submissions.read_time(a.deadline)
+        if end < submissions.now():
+            raise lean.LeanError(f"the deadline {a.deadline} has passed")
+        optional["deadline"] = submissions.show_time(end)
+    if a.reveal_days:
+        optional["reveal_days"] = a.reveal_days
     axioms = lean.check_axioms(a.axiom or lean.STANDARD_AXIOMS)
     source = read(a.file)
     r = lean.vet(source, a.theorem, a.project, a.budget, a.timeout, dependencies_only=True, memory=memory_limit(a))
@@ -211,7 +222,7 @@ def cmd_lock(a) -> int:
         "title": a.title,
         "created": dt.date.today().isoformat(),
         "reward": {"amount": a.reward, "currency": a.currency} if a.reward is not None else None,
-        **informal,
+        **optional,
         "theorem": r["theorem"],
         "statement": r["statement"],
         "statement_raw": r["statement_raw"],
@@ -280,6 +291,8 @@ def cmd_status(a) -> int:
         say(f"  in Lean:  {b['statement']}")
     for e in b.get("examples", []):
         say(f"  example: {e['statement']}" + ("" if e["status"] == "holds" else f" ({e['status']})"))
+    if "deadline" in b:
+        say(f"  deadline: {b['deadline']}")
     show_axioms(b)
     for code, reason in b["accepted"].items():
         say(f"  ! accepted {code}: \"{reason}\"")
@@ -292,8 +305,13 @@ def cmd_status(a) -> int:
     return 1 if todo else 0
 
 
-def cmd_check(a) -> int:
-    b = load(a.bounty)
+def judge(a, b: dict, solution: str) -> dict:
+    """Judge a proof as someone who is about to pay for it should, and return the verdict."""
+    trial = a.even_if_not_ready or a.trust_lock or a.inadvisably_no_sandbox
+    if a.sign and trial:
+        raise lean.LeanError("a signed verdict has to come from a full check, so it cannot skip any part")
+    if a.sign and not Path(a.sign).exists():
+        raise lean.LeanError(f"there is no key at {a.sign}")  # before judging, which can take long
     if a.terms and a.terms != terms(b):
         raise lean.LeanError(f"these are not the terms that were published: the file has {terms(b)}")
     todo = problems(b, a.signers)
@@ -313,11 +331,20 @@ def cmd_check(a) -> int:
                  if is_hard_blocker(f) or (f["code"] == "runs-code" and "runs-code" not in b["accepted"])]
         if found and not a.even_if_not_ready:
             raise lean.LeanError("this bounty does not pass vetting, so nothing can be paid on it: " + "; ".join(found))
-    solution = read(a.solution)
     r = lean.compare(b, solution, a.project, a.paranoid, a.inadvisably_no_sandbox, a.timeout, memory_limit(a))
     r["bounty"], r["fingerprint"], r["terms"] = b["id"], b["fingerprint"], terms(b)
     r["reviews_signed"] = bool(a.signers)
     r["solution_sha256"] = hashlib.sha256(solution.encode()).hexdigest()
+    r["judged"], r["tool"], r["trial"] = submissions.show_time(submissions.now()), f"bountygate {__version__}", trial
+    return r
+
+
+def finish(a, b: dict, r: dict) -> int:
+    """Sign, save and show a verdict."""
+    if a.sign:
+        r["signature"] = signing.sign(canonical_json(r), a.sign, signing.VERDICT)
+    if a.verdict:
+        Path(a.verdict).write_text(json.dumps(r, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     if a.json:
         print(json.dumps(r, indent=2, ensure_ascii=False))
     else:
@@ -332,6 +359,129 @@ def cmd_check(a) -> int:
         if not r["sandboxed"]:
             say("  ! ran without a sandbox, so do not rely on this for a payout")
     return 0 if r["accepted"] else 1
+
+
+def cmd_check(a) -> int:
+    b = load(a.bounty)
+    return finish(a, b, judge(a, b, read(a.solution)))
+
+
+def cmd_verify(a) -> int:
+    r = read_json(a.verdict, "a verdict")
+    if not isinstance(r.get("signature"), str) or not isinstance(r.get("accepted"), bool):
+        raise lean.LeanError("this is not a signed verdict")
+    who = signing.signed_by(canonical_json({k: v for k, v in r.items() if k != "signature"}), r["signature"], a.signers, signing.VERDICT)
+    if not who:
+        raise lean.LeanError(f"nobody in {a.signers} signed this verdict, or it was changed since")
+    if a.terms and r["terms"] != a.terms:
+        raise lean.LeanError(f"this verdict is about a bounty with other terms: {r['terms']}")
+    if a.solution and r["solution_sha256"] != hashlib.sha256(read(a.solution).encode()).hexdigest():
+        raise lean.LeanError("this verdict is about another solution")
+    say(("ACCEPTED" if r["accepted"] else "REJECTED") + f"  {r['bounty']}  judged {r['judged']}, signed by {who}")
+    say(f"  terms {r['terms']}")
+    say(f"  solution sha256:{r['solution_sha256']}" + (f", handed in by {r['by']}" if "by" in r else ""))
+    return 0 if r["accepted"] else 1
+
+
+def read_json(path, what: str) -> dict:
+    try:
+        data = json.loads(read(path))
+    except (ValueError, RecursionError):
+        data = None
+    if not isinstance(data, dict):
+        raise lean.LeanError(f"{path} is not {what}")
+    return data
+
+
+def log_path(a) -> Path:
+    return Path(a.log) if a.log else Path(a.bounty).with_suffix(".log.jsonl")
+
+
+def cmd_seal(a) -> int:
+    b = load(a.bounty)
+    kept = submissions.seal(terms(b), a.by, read(a.solution))
+    out = Path(a.output or a.solution + ".seal.json")
+    # Whoever has this file can open the seal, so only its owner may read it.
+    try:
+        with open(os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
+            f.write(json.dumps(kept, indent=2, ensure_ascii=False) + "\n")
+    except FileExistsError:
+        raise lean.LeanError(f"{out} already exists, and replacing it could make an earlier seal impossible to open") from None
+    print(kept["seal"])
+    say(f"Send this seal and your name to whoever runs the bounty. Keep {out} secret, and do not change {a.solution}.", file=sys.stderr)
+    say(f"Show both within {count(submissions.reveal_days(b), 'day')} of handing in the seal. If you have not yet, run `bountygate check` first.",
+        file=sys.stderr)
+    return 0
+
+
+def cmd_submit(a) -> int:
+    b = load(a.bounty)
+    todo = problems(b, a.signers)
+    if todo:
+        raise lean.LeanError("this bounty is not ready: " + "; ".join(todo))
+    path = log_path(a)
+    with alone(path):
+        log = submissions.start(path, b, terms(b))
+        entry = submissions.add_seal(log, b, a.seal, a.by)
+    say(f"Seal {entry['number']} by {a.by} was received at {entry['time']}.")
+    say(f"  receipt {entry['hash']}")
+    say(f"  the proof has to be shown before {submissions.show_time(submissions.open_until(b, entry))}")
+    return 0
+
+
+def cmd_reveal(a) -> int:
+    b, kept, solution = load(a.bounty), read_json(a.seal, "a file made by `bountygate seal`"), read(a.solution)
+    path = log_path(a)
+    if not path.exists():
+        raise lean.LeanError(f"there is no log at {path}")
+    log = submissions.start(path, b, terms(b))
+    entry = submissions.find_seal(log, kept)
+    submissions.may_open(log, b, entry)
+    if hashlib.sha256(solution.encode()).hexdigest() != kept["solution_sha256"]:
+        raise lean.LeanError("this is not the solution that was sealed")
+    a.even_if_not_ready = a.trust_lock = a.inadvisably_no_sandbox = False
+    r = judge(a, b, solution)
+    with alone(path):
+        log = submissions.start(path, b, terms(b))
+        if any(e["kind"] == "reveal" and e["seal_number"] == entry["number"] for e in log.entries):
+            raise lean.LeanError("this seal was opened already")
+        log.add("reveal", seal_number=entry["number"], accepted=r["accepted"], solution_sha256=r["solution_sha256"])
+    r["by"], r["seal"], r["received"], r["log_head"] = entry["by"], entry["seal"], entry["time"], log.head
+    status = finish(a, b, r)
+    if not a.json:
+        show_standing(submissions.standing(log, b))
+    return status
+
+
+def show_standing(now: dict):
+    w = now["winner"]
+    if not w:
+        say("Nobody has won yet.")
+    elif now["final"]:
+        say(f"WINNER: {w['by']}, with seal {w['number']} from {w['time']}")
+    else:
+        say(f"{w['by']} is ahead with seal {w['number']}, but these earlier seals can still be opened: "
+            + ", ".join(map(str, now["waiting_for"])))
+
+
+def cmd_submissions(a) -> int:
+    b, path = load(a.bounty), log_path(a)
+    if not path.exists():
+        raise lean.LeanError(f"there is no log at {path}")
+    log = submissions.start(path, b, terms(b))
+    for receipt in a.receipt or []:
+        if receipt not in [e["hash"] for e in log.entries]:
+            raise lean.LeanError(f"the log does not contain {receipt}, so it was rewritten since that was handed out")
+    now = submissions.standing(log, b)
+    if a.json:
+        print(json.dumps({"bounty": b["id"], "terms": log.terms, "head": log.head, **now}, indent=2, ensure_ascii=False))
+    else:
+        for r in now["submissions"]:
+            until = f", until {r['open_until']}" if r["state"] == "sealed" else ""
+            say(f"  {r['number']}  {r['time']}  {r['by']}  {r['state']}{until}")
+        show_standing(now)
+        say(f"  head {log.head}")
+    return 0 if now["final"] else 1
 
 
 def positive(text: str) -> int:
@@ -384,6 +534,8 @@ def build_parser() -> argparse.ArgumentParser:
             q.add_argument("--reward", type=amount)
             q.add_argument("--currency", default="USD")
             q.add_argument("--reviews", type=not_negative, default=2, help="approving reviews needed (default 2)")
+            q.add_argument("--deadline", metavar="DATE", help="when the last seal is taken, as in 2030-12-31 or 2030-12-31T18:00Z")
+            q.add_argument("--reveal-days", type=positive, metavar="N", help="days between handing in a seal and showing the proof (default 14)")
             q.add_argument("--accept", action="append", metavar="CODE=REASON")
             q.add_argument("--axiom", action="append", help="allowed axiom, instead of the standard three (repeat)")
             q.add_argument("--force", action="store_true", help="replace an existing bounty file and its reviews")
@@ -425,18 +577,63 @@ def build_parser() -> argparse.ArgumentParser:
     signed_only(q)
     q.set_defaults(fn=cmd_status)
 
+    def judging(q):
+        lean_options(q)
+        q.add_argument("--terms", metavar="HASH", help="refuse unless these are the bounty's terms")
+        signed_only(q)
+        q.add_argument("--json", action="store_true")
+        q.add_argument("--paranoid", action="store_true", help="also run the independent kernels bundled with Lean")
+        q.add_argument("--verdict", metavar="FILE", help="also save the verdict there")
+        q.add_argument("--sign", metavar="KEY", help="sign the verdict with this SSH key")
+
     q = sub.add_parser("check", help="judge a submitted proof with `lake comparator`")
     q.add_argument("bounty")
     q.add_argument("solution")
-    lean_options(q)
-    q.add_argument("--terms", metavar="HASH", help="refuse unless these are the bounty's terms")
-    signed_only(q)
-    q.add_argument("--json", action="store_true")
-    q.add_argument("--paranoid", action="store_true", help="also run the independent kernels bundled with Lean")
+    judging(q)
     q.add_argument("--even-if-not-ready", action="store_true", help="judge anyway, for a trial run (never for a payout)")
     q.add_argument("--trust-lock", action="store_true", help="skip vetting the locked statement again")
     q.add_argument("--inadvisably-no-sandbox", action="store_true", help="let the submission's code run with your permissions")
     q.set_defaults(fn=cmd_check)
+
+    q = sub.add_parser("verify", help="check who signed a verdict")
+    q.add_argument("verdict")
+    q.add_argument("--signers", metavar="FILE", required=True, help="the judges you trust (allowed_signers format)")
+    q.add_argument("--terms", metavar="HASH", help="refuse unless it is about these terms")
+    q.add_argument("--solution", metavar="FILE", help="refuse unless it is about this solution")
+    q.set_defaults(fn=cmd_verify)
+
+    def logged(q):
+        q.add_argument("--log", metavar="FILE", help="the log of submissions (default: next to the bounty, ending in .log.jsonl)")
+
+    q = sub.add_parser("seal", help="for solvers: prove that you have a proof without showing it")
+    q.add_argument("bounty")
+    q.add_argument("solution")
+    q.add_argument("--by", required=True, metavar="NAME")
+    q.add_argument("-o", "--output", metavar="FILE", help="where to keep the secret (default: next to the solution)")
+    q.set_defaults(fn=cmd_seal)
+
+    q = sub.add_parser("submit", help="for hosts: write a seal into the log")
+    q.add_argument("bounty")
+    q.add_argument("seal")
+    q.add_argument("--by", required=True, metavar="NAME")
+    signed_only(q)
+    logged(q)
+    q.set_defaults(fn=cmd_submit)
+
+    q = sub.add_parser("reveal", help="for hosts: open a seal, judge the proof and write the result into the log")
+    q.add_argument("bounty")
+    q.add_argument("solution")
+    q.add_argument("seal", help="the file that `bountygate seal` made")
+    judging(q)
+    logged(q)
+    q.set_defaults(fn=cmd_reveal)
+
+    q = sub.add_parser("submissions", help="show who was first (exits with 0 once there is a final winner)")
+    q.add_argument("bounty")
+    q.add_argument("--receipt", action="append", metavar="HASH", help="refuse if the log no longer contains this (repeat)")
+    q.add_argument("--json", action="store_true")
+    logged(q)
+    q.set_defaults(fn=cmd_submissions)
     return p
 
 

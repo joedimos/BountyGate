@@ -24,7 +24,7 @@ jobs:
         env:
           TAG: ${{ github.event.release.tag_name }}
         run: test "$TAG" = "v$(python -c 'import bountygate; print(bountygate.__version__)')"
-      - run: python -m unittest tests/test_bounty.py tests/test_batch.py tests/test_opinion.py
+      - run: python -m unittest tests/test_bounty.py tests/test_batch.py tests/test_opinion.py tests/test_submissions.py
       - run: pip install build twine && python -m build && twine check --strict dist/*
       - uses: actions/upload-artifact@v7
         with:

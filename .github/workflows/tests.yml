@@ -30,7 +30,7 @@ jobs:
       - run: pip install jsonschema
       - run: pip install 'anthropic>=2'
         if: matrix.python != '3.9'
-      - run: python -m unittest -v tests/test_bounty.py tests/test_batch.py tests/test_opinion.py
+      - run: python -m unittest -v tests/test_bounty.py tests/test_batch.py tests/test_opinion.py tests/test_submissions.py
 
   action:
     runs-on: ubuntu-24.04

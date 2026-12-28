@@ -8,8 +8,9 @@ from pathlib import Path
 
 from .lean import LeanError
 
-# Part of what is signed, so that a signature made for something else cannot be passed off as a review.
-NAMESPACE = "bountygate"
+# Part of what is signed, so that a signature made for something else cannot be passed off as a review or a verdict.
+REVIEW = "bountygate"
+VERDICT = "bountygate-verdict"
 
 
 def _ssh_keygen(*args, text: str):
@@ -20,20 +21,29 @@ def _ssh_keygen(*args, text: str):
         raise LeanError("`ssh-keygen` was not found. Signed reviews need OpenSSH 8.2 or later")
 
 
-def sign(text: str, key) -> str:
+def sign(text: str, key, namespace=REVIEW) -> str:
     """Sign with a private key file, or with a public key file whose private half is in ssh-agent."""
     if not Path(key).exists():
         raise LeanError(f"there is no key at {key}")
-    out = _ssh_keygen("sign", "-f", key, "-n", NAMESPACE, text=text)
+    out = _ssh_keygen("sign", "-f", key, "-n", namespace, text=text)
     if out.returncode != 0 or not out.stdout:
-        raise LeanError("could not sign the review: " + out.stderr.decode(errors="replace").strip())
+        raise LeanError("could not sign this: " + out.stderr.decode(errors="replace").strip())
     return out.stdout.decode()
 
 
-def is_signed_by(text: str, signature: str, who: str, signers) -> bool:
+def signed_by(text: str, signature: str, signers, namespace) -> str | None:
+    """Who in `signers` made this signature, if anybody did."""
+    with tempfile.NamedTemporaryFile("w", suffix=".sig") as f:
+        f.write(signature)
+        f.flush()
+        found = _ssh_keygen("find-principals", "-f", signers, "-s", f.name, text="").stdout.decode(errors="replace")
+    return next((who for who in found.splitlines() if is_signed_by(text, signature, who, signers, namespace)), None)
+
+
+def is_signed_by(text: str, signature: str, who: str, signers, namespace=REVIEW) -> bool:
     """Is this `who`'s signature, according to `signers`, a file in OpenSSH's allowed_signers format?"""
     with tempfile.NamedTemporaryFile("w", suffix=".sig") as f:
         f.write(signature)
         f.flush()
-        out = _ssh_keygen("verify", "-f", signers, "-I", who, "-n", NAMESPACE, "-s", f.name, text=text)
+        out = _ssh_keygen("verify", "-f", signers, "-I", who, "-n", namespace, "-s", f.name, text=text)
     return out.returncode == 0

@@ -91,6 +91,11 @@ class Batch(Folder):
                                             "clean": 2, "warnings": 0, "blocked": 1, "error": 1})
         self.assertEqual([r["file"] for r in saved["results"]], ["a", "a", "b", "c"])
         self.assertEqual(json.loads(self.run_with(answers, "a", "--json", "-")[1])["summary"]["blocked"], 1)
+        self.run_with(answers, "a", "b", "c", "d", "--markdown", "out.md")
+        text = Path("out.md").read_text()
+        self.assertIn("- `c:3` and `a:3`", text)
+        self.assertIn("| ✗ | `one`<br>`a:3` | ! **no-witness**: `m`<br>✗ **false**: `m` |", text)
+        self.assertLess(text.index("`one`"), text.index("could not be vetted: `does not compile`"))
 
     def test_hostile_text(self):
         """Names and messages can contain anything, and must not become commands, links, mentions or table cells."""
@@ -120,7 +125,9 @@ class Batch(Folder):
         text = batch.markdown({"summary": {"files": 1, "files_with_nothing_to_prove": 0, "statements": 500, "clean": 0,
                                            "warnings": 0, "blocked": 500, "error": 0}, "results": many})
         self.assertLess(len(text), 65_536)
-        self.assertRegex(text, r"… and \d+ more")
+        shown = text.count("| ✗ |")
+        self.assertGreater(shown, 50)
+        self.assertIn(f"… and {500 - shown} more", text)
 
 
 class Action(Folder):

@@ -23,6 +23,12 @@ To measure this, 34 new statements were written after the engine was finished an
 - `lock --informal` stores the problem in ordinary words in the bounty file. `status` shows it next to the Lean and the examples.
 - New command `opinion` asks a language model what the Lean says, and whether that is the problem in words. It is optional, needs an extra package and an API account, and never counts as a review.
 
+### Submissions
+
+- `seal`, `submit`, `reveal` and `submissions` settle who was first, without a solver having to show a proof before their claim to it is on record. The log of submissions shows if it was changed.
+- `lock --deadline` and `--reveal-days` set the time for that.
+- `check --sign` signs a verdict, and `verify` checks one.
+
 ### Limits
 
 - `--memory` stops Lean when it and everything it started use more than that many GB, by default 80% of the machine. This needs Linux.

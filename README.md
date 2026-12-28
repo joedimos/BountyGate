@@ -196,7 +196,42 @@ Then pass `--signers FILE` to `status` and `check`, and approvals without a vali
 
 It does not implement its own judge. It rebuilds the locked statement and hands both files to `lake comparator`, the judge that ships with Lean. That confirms the submission proves the same statement, uses only allowed axioms and passes the kernel, inside a sandbox. Tell solvers to copy the line with the theorem as it is: they may rename its bound variables, but the judge refuses a proof that renames a universe variable, even a correct one. `--paranoid` adds the independent kernels bundled with Lean.
 
+### Signed verdicts
+
+`check --verdict FILE` saves the verdict, and `--sign KEY` signs it with an SSH key. Whoever pays can then confirm who judged which proof for which bounty, without running Lean:
+
+```
+bountygate check bounty.json solution.lean --verdict verdict.json --sign ~/.ssh/id_ed25519
+bountygate verify verdict.json --signers judges.txt --terms sha256:... --solution solution.lean
+```
+
+`verify` exits with 0 for an accepted proof, 1 for a rejected one, and 2 if nobody in `judges.txt` signed exactly this verdict. A check that skips something, as with `--trust-lock`, cannot be signed.
+
 `lock --axiom NAME` replaces the three standard axioms with your own list. `sorryAx` is always refused, and any other addition is shown by `status` and `check`.
+
+## Who was first
+
+Whoever sends in a proof shows it to somebody, who could claim it as their own. To prevent that, a solver first hands in a *seal*, which proves that they have the proof without showing it. They show the proof later, and the earliest seal with a correct proof wins.
+
+```
+# The solver checks the proof, seals it, and sends the seal
+bountygate check bounty.json solution.lean
+bountygate seal bounty.json solution.lean --by "Emmy"
+
+# The host writes it into the log, and returns the receipt that this prints
+bountygate submit bounty.json sha256:... --by "Emmy"
+
+# The solver sends solution.lean and solution.lean.seal.json. The host opens the seal and judges the proof
+bountygate reveal bounty.json solution.lean solution.lean.seal.json --verdict verdict.json --sign ~/.ssh/id_ed25519
+
+# Anybody who has the log can see where things stand
+bountygate submissions bounty.json --receipt sha256:...
+```
+
+- A proof has to be shown within 14 days of its seal. `lock --reveal-days` changes that, and `lock --deadline 2030-12-31` sets when the last seal is taken. Both are part of the terms.
+- A winner is final once every earlier seal has been opened or can no longer be. So a stranger who hands in empty seals can delay a payout by that many days, but not prevent it.
+- Every line of the log contains the hash of the line before it. A host who rewrites the log can still make a consistent new one, but a solver's receipt will not be in it. Publish the log, or its `head`, after every change. The times are the host's word.
+- A seal is tied to the solver's name, the terms and the exact text of the solution.
 
 ## Limits
 
