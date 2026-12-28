@@ -71,7 +71,7 @@ def Sorted : List Nat → Prop | [] => True | [_] => True | a :: b :: l => a ≤
 def ins (x : Nat) : List Nat → List Nat | [] => [x] | y :: l => if x ≤ y then x :: y :: l else y :: ins x l
 theorem t (x : Nat) (l : List Nat) (h : Sorted l) : Sorted (ins x l) := by sorry
 
---! collatz | integer-division | 
+--! collatz |  | 
 def step (n : Nat) : Nat := if n % 2 = 0 then n / 2 else 3 * n + 1
 theorem t (n : Nat) (h : n > 0) : ∃ k, Nat.repeat step k n = 1 := by sorry
 
@@ -195,3 +195,45 @@ theorem t (x y : BitVec 8) : x + y = (x ^^^ y) + ((x &&& y) <<< 1) := by sorry
 
 --! frobenius coin |  | trivial
 theorem t (n : Nat) (h : n ≥ 24) : ∃ a b, n = 5 * a + 7 * b := by sorry
+
+--! mono honest |  | trivial
+theorem t (f : Nat → Nat) (h : ∀ n, f n < f (n + 1)) (g : ∀ n, f n ≤ 3 * n + 7) : ∃ n, f (n + 1) ≤ f n + 3 := by sorry
+
+--! exchange |  | 
+theorem t (m n : Nat) (h : ∃ k, 5 * m + 3 * n = 11 * k) : ∃ k, 9 * m + n = 11 * k := by sorry
+
+--! goldbach, again |  | 
+def P (n : Nat) : Prop := 1 < n ∧ ∀ m, m ∣ n → m = 1 ∨ m = n
+theorem t (n : Nat) (h : n > 2) (e : n % 2 = 0) : ∃ p q, P p ∧ P q ∧ n = p + q := by sorry
+
+--! collatz, again |  | 
+def c (n : Nat) : Nat := if n % 2 = 0 then n / 2 else 3 * n + 1
+theorem t (n : Nat) (h : n > 0) : ∃ k, Nat.repeat c k n = 1 := by sorry
+
+--! increasing le |  | 
+theorem t (f : Nat → Nat) (h : ∀ n, f n < f (n + 1)) : ∀ n, n ≤ f n := by sorry
+
+--! nonincreasing stops |  | 
+theorem t (f : Nat → Nat) (h : ∀ n, f (n + 1) ≤ f n) : ∃ N, ∀ n, n ≥ N → f n = f N := by sorry
+
+--! ramsey-ish |  | 
+theorem t (R : Fin 6 → Fin 6 → Bool) (s : ∀ a b, R a b = R b a) : ∃ a b c, a ≠ b ∧ b ≠ c ∧ a ≠ c ∧ R a b = R b c ∧ R b c = R a c := by sorry
+
+--! twin |  | 
+def P (n : Nat) : Prop := 1 < n ∧ ∀ m, m ∣ n → m = 1 ∨ m = n
+theorem t (N : Nat) : ∃ p, p > N ∧ P p ∧ P (p + 2) := by sorry
+
+--! sqrt2 |  | 
+theorem t (p q : Nat) (h : p * p = 2 * (q * q)) : q = 0 := by sorry
+
+--! equivalence |  | trivial
+theorem t (R : Nat → Nat → Prop) (s : ∀ a b, R a b → R b a) (t : ∀ a b c, R a b → R b c → R a c) (e : ∀ a, ∃ b, R a b) : ∀ a, R a a := by sorry
+
+--! tree flip |  | 
+inductive T | l | n (a b : T)
+def T.flip : T → T | l => l | n a b => n b.flip a.flip
+def T.size : T → Nat | l => 1 | n a b => a.size + b.size + 1
+theorem t (a : T) : a.flip.size = a.size := by sorry
+
+--! inverse |  | trivial
+theorem t (f g : Nat → Nat) (h : ∀ x, g (f x) = x) (k : ∀ y, ∃ x, f x = y) : ∀ y, f (g y) = y := by sorry

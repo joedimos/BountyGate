@@ -1,8 +1,9 @@
-"""Command line: vet, lock, review, status, check."""
+"""Vet a Lean statement before anyone is paid to prove it, and judge the proofs."""
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import hashlib
 import json
@@ -11,9 +12,21 @@ import sys
 import traceback
 from pathlib import Path
 
-from . import __version__, lean, signing
-from .bounty import (SCHEMA, alone, content_problems, count, is_hard_blocker, is_signed, load, person, problems, save,
-                     signed_text, terms)
+from . import __version__, batch, lean, limits, signing
+from .bounty import (
+    SCHEMA,
+    alone,
+    content_problems,
+    count,
+    is_hard_blocker,
+    is_signed,
+    load,
+    person,
+    problems,
+    save,
+    signed_text,
+    terms,
+)
 
 MARK = {"blocker": "✗", "warning": "!", "info": "·"}
 
@@ -83,14 +96,50 @@ def read(path) -> str:
     return Path(path).read_text(encoding="utf-8-sig")  # some editors on Windows put a mark at the start
 
 
+def memory_limit(a) -> float | None:
+    """In GB. Without a wish, leave the machine some room, so that Lean is stopped before other programs are."""
+    if a.memory is not None:
+        return a.memory or None
+    machine = limits.machine_memory()
+    return round(machine / limits.GB * 0.8, 1) if machine else None
+
+
 def cmd_vet(a) -> int:
-    r = lean.vet(read(a.file), a.theorem, a.project, a.budget, a.timeout)
+    r = lean.vet(read(a.file), a.theorem, a.project, a.budget, a.timeout, memory=memory_limit(a))
     warn_if_open(r)
     if a.json:
         print(json.dumps(r, indent=2, ensure_ascii=False))
     else:
         show_report(r)
     return 1 if any(f["severity"] == "blocker" for f in r["findings"]) else 0
+
+
+def cmd_batch(a) -> int:
+    def show(found):
+        for r in found:
+            words = r["error"] if r["verdict"] == "error" else ", ".join(batch.codes(r)) or "clean"
+            say(f"{batch.MARK[r['verdict']]} {batch.place(r)}  {r['theorem']}  {words}")
+            if r.get("same_as"):
+                say(f"    the same statement as {r['same_as']}")
+
+    files = batch.collect(a.paths)
+    quiet = a.json == "-"
+    with batch.quoted() if a.github else contextlib.nullcontext():
+        result = batch.vet_files(files, a.project, a.budget, a.timeout, memory_limit(a), a.jobs, a.proved,
+                                 (lambda found: None) if quiet else show)
+        if quiet:
+            print(batch.to_json(result))
+        else:
+            say("\n" + batch.summary_line(result))
+        if not all(r.get("sandboxed", True) for r in result["results"]):
+            warn_if_open({"sandboxed": False})
+    if a.json and not quiet:
+        Path(a.json).write_text(batch.to_json(result) + "\n", encoding="utf-8")
+    if a.markdown:
+        Path(a.markdown).write_text(batch.markdown(result), encoding="utf-8")
+    if a.github:
+        print("\n".join(batch.github_commands(result)))
+    return batch.exit_code(result, a.fail_on)
 
 
 def refuse_to_replace(a):
@@ -103,7 +152,7 @@ def cmd_lock(a) -> int:
     accepted = parse_accept(a.accept)
     axioms = lean.check_axioms(a.axiom or lean.STANDARD_AXIOMS)
     source = read(a.file)
-    r = lean.vet(source, a.theorem, a.project, a.budget, a.timeout, dependencies_only=True)
+    r = lean.vet(source, a.theorem, a.project, a.budget, a.timeout, dependencies_only=True, memory=memory_limit(a))
     warn_if_open(r)
     lean.check_packages(r["environment"]["packages"])
     lean.check_judge(r["environment"]["lean"])
@@ -201,7 +250,7 @@ def cmd_check(a) -> int:
         raise lean.LeanError("this bounty has dependencies: pass --project with a built copy of them")
     if not a.trust_lock:
         now = lean.vet(b["source"], b["theorem"], a.project, b["vet"].get("budget", 20000), a.timeout,
-                       version=b["environment"]["lean"], dependencies_only=True)
+                       version=b["environment"]["lean"], dependencies_only=True, memory=memory_limit(a))
         if now["fingerprint"] != b["fingerprint"]:
             raise lean.LeanError("the locked source no longer matches its fingerprint, so the file was edited")
         # The findings in the file are only what the file says. Look again before money depends on them.
@@ -211,7 +260,7 @@ def cmd_check(a) -> int:
         if found and not a.even_if_not_ready:
             raise lean.LeanError("this bounty does not pass vetting, so nothing can be paid on it: " + "; ".join(found))
     solution = read(a.solution)
-    r = lean.compare(b, solution, a.project, a.paranoid, a.inadvisably_no_sandbox, a.timeout)
+    r = lean.compare(b, solution, a.project, a.paranoid, a.inadvisably_no_sandbox, a.timeout, memory_limit(a))
     r["bounty"], r["fingerprint"], r["terms"] = b["id"], b["fingerprint"], terms(b)
     r["reviews_signed"] = bool(a.signers)
     r["solution_sha256"] = hashlib.sha256(solution.encode()).hexdigest()
@@ -258,6 +307,8 @@ def build_parser() -> argparse.ArgumentParser:
     def lean_options(q):
         q.add_argument("--project", help="Lake project whose Lean version and dependencies to use")
         q.add_argument("--timeout", type=positive, default=3600, help="seconds before giving up")
+        q.add_argument("--memory", type=amount, metavar="GB",
+                       help="stop Lean when it uses more than this (default: 80%% of the machine; 0 for no limit; needs Linux)")
 
     def signed_only(q):
         q.add_argument("--signers", metavar="FILE", help="only count approvals signed by these people (allowed_signers format)")
@@ -281,6 +332,18 @@ def build_parser() -> argparse.ArgumentParser:
             q.add_argument("--accept", action="append", metavar="CODE=REASON")
             q.add_argument("--axiom", action="append", help="allowed axiom, instead of the standard three (repeat)")
             q.add_argument("--force", action="store_true", help="replace an existing bounty file and its reviews")
+
+    q = sub.add_parser("batch", help="vet every theorem in many files or folders whose proof is `sorry`")
+    q.add_argument("--proved", action="store_true", help="also vet the theorems that are proved")
+    q.add_argument("paths", nargs="+", metavar="path")
+    q.add_argument("--budget", type=positive, default=20000, help="heartbeats (thousands) per tactic")
+    lean_options(q)
+    q.add_argument("--jobs", type=positive, help="files to vet at the same time")
+    q.add_argument("--fail-on", choices=["blocker", "warning", "never"], default="blocker", help="what makes the exit code 1")
+    q.add_argument("--json", metavar="FILE", help="write the full reports there (- for standard output)")
+    q.add_argument("--markdown", metavar="FILE", help="write a summary for a pull request there")
+    q.add_argument("--github", action="store_true", help="also show the findings next to the code on GitHub")
+    q.set_defaults(fn=cmd_batch)
 
     q = sub.add_parser("review", help="record what the statement says, in a person's own words")
     q.add_argument("bounty")

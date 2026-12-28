@@ -56,7 +56,7 @@ theorem t (x : Nat × Nat) : x.1 ≤ x.2 := by sorry
 --! false, big case | false | 
 theorem t (n : Nat) : n < 40 := by sorry
 
---! false at 41 |  | 
+--! false at 41 | false | 
 def Prime (p : Nat) : Prop := p ≥ 2 ∧ ∀ m, m ∣ p → m = 1 ∨ m = p
 theorem t (n : Nat) : Prime (n * n + n + 41) := by sorry
 
@@ -314,3 +314,120 @@ theorem t (p q : Prop) (h : p ↔ ¬p) : q := by sorry
 
 --! length clash | vacuous | unused-variable trivial no-witness known
 theorem t (l : List Nat) (h : l.length = 0) (g : l ≠ []) : l.sum = 5 := by sorry
+
+--! two preds | false | 
+theorem t (P Q : Nat → Prop) (h : ∀ x, P x ∨ Q x) : (∀ x, P x) ∨ (∀ x, Q x) := by sorry
+
+--! exists swap | false | 
+theorem t (R : Nat → Nat → Prop) (h : ∀ x, ∃ y, R x y) : ∃ y, ∀ x, R x y := by sorry
+
+--! tree mirror | false | 
+inductive Tr | leaf | node (v : Nat) (l r : Tr)
+def Tr.mirror : Tr → Tr | leaf => leaf | node v l r => node v r.mirror l.mirror
+theorem t (t : Tr) : t.mirror = t := by sorry
+
+--! descent | vacuous | 
+theorem t (f : Nat → Nat) (h : ∀ n, f (n + 1) < f n) : f 0 = 5 := by sorry
+
+--! descent gt | vacuous | 
+theorem t (a : Nat → Nat) (n : Nat) (h : ∀ k, a k > a (k + 1)) : a n = n := by sorry
+
+--! descent pairs | vacuous | 
+theorem t (f : Nat → Nat) (h : ∀ i j, i < j → f j < f i) : f 0 = 5 := by sorry
+
+--! grow bounded | vacuous | 
+theorem t (f : Nat → Nat) (h : ∀ n, f n < f (n + 1)) (b : ∀ n, f n ≤ 500) : f 0 = 5 := by sorry
+
+--! grow by two | vacuous | 
+theorem t (f : Nat → Nat) (h : ∀ n, f n + 2 ≤ f (n + 1)) (b : ∀ n, f n < 9999) : f 0 = 5 := by sorry
+
+--! tree size | false | 
+inductive Tr | leaf | node (l r : Tr)
+def Tr.size : Tr → Nat | leaf => 1 | node l r => l.size + r.size
+def Tr.depth : Tr → Nat | leaf => 0 | node l r => 1 + max l.depth r.depth
+theorem t (t : Tr) : t.size = 2 ^ t.depth := by sorry
+
+--! bst | false | 
+inductive Bt | nil | node (l : Bt) (v : Nat) (r : Bt)
+def Bt.toList : Bt → List Nat | nil => [] | node l v r => l.toList ++ [v] ++ r.toList
+theorem t (a b : Bt) (h : a.toList = b.toList) : a = b := by sorry
+
+--! swap 3 | false | 
+theorem t (R : Nat → Nat → Prop) (h : ∃ x, ∀ y, R x y) : ∀ y, ∃ x, R y x := by sorry
+
+--! swap ok | trivial | 
+theorem t (R : Nat → Nat → Prop) (h : ∃ y, ∀ x, R x y) : ∀ x, ∃ y, R x y := by sorry
+
+--! unbounded | false | 
+theorem t (P : Nat → Prop) (h : ∀ n, ∃ m, m > n ∧ P m) : ∀ n, P n := by sorry
+
+--! prime pairs | false | 
+def Pr (n : Nat) : Prop := 1 < n ∧ ∀ m, m ∣ n → m = 1 ∨ m = n
+theorem t (p : Nat) (h : Pr p) : Pr (p + 2) := by sorry
+
+--! euler poly | false | 
+def Pr (n : Nat) : Prop := 1 < n ∧ ∀ m, m ∣ n → m = 1 ∨ m = n
+theorem t (n : Nat) : Pr (n * n + n + 41) := by sorry
+
+--! list rev app | false | 
+theorem t (a b : List Nat) : (a ++ b).reverse = a.reverse ++ b.reverse := by sorry
+
+--! inj to surj | false | 
+theorem t (f : Nat → Nat) (h : ∀ a b, f a = f b → a = b) : ∀ y, ∃ x, f x = y := by sorry
+
+--! relation sym trans refl | false | 
+theorem t (R : Nat → Nat → Prop) (s : ∀ a b, R a b → R b a) (t : ∀ a b c, R a b → R b c → R a c) : ∀ a, R a a := by sorry
+
+--! antisym missing | false | 
+theorem t (R : Nat → Nat → Prop) (r : ∀ a, R a a) (t : ∀ a b c, R a b → R b c → R a c) (a b : Nat) (h : R a b) (k : R b a) : a = b := by sorry
+
+--! count | false | 
+theorem t (l : List Nat) (h : l.length > 2) : ∃ x, x ∈ l ∧ x > 0 := by sorry
+
+--! pow comm, again | false | 
+theorem t (a b : Nat) (h : a > 0) (k : b > 0) : a ^ b = b ^ a := by sorry
+
+--! perfect sq | false | 
+def Sq (n : Nat) : Prop := ∃ k, n = k * k
+theorem t (a b : Nat) (h : Sq a) (k : Sq b) : Sq (a + b) := by sorry
+
+--! decr four steps | vacuous | 
+theorem t (f : Nat → Nat) (h : ∀ n, f (n + 1) + 1 ≤ f n) : f 3 = 2 := by sorry
+
+--! empty type | vacuous | 
+theorem t (f : Nat → Empty) : f 0 = f 1 := by sorry
+
+--! mod clash | vacuous | 
+theorem t (n : Nat) (h : n % 6 = 3) (k : n % 2 = 0) : n > 100 := by sorry
+
+--! len clash | vacuous | 
+theorem t (l : List Nat) (h : l.length = 0) (k : 5 ∈ l) : l = [5] := by sorry
+
+--! option, again | false | 
+theorem t (o : Option Nat) (h : o ≠ none) : o = some 0 := by sorry
+
+--! tree flip count | false | 
+inductive T | l | n (a b : T)
+def T.leaves : T → Nat | l => 1 | n a b => a.leaves + b.leaves
+theorem t (a b : T) (h : a.leaves = b.leaves) : a = b := by sorry
+
+--! bounded strictly | vacuous | 
+theorem t (f : Nat → Nat) (h : ∀ a b, a < b → f a < f b) (k : ∀ n, f n < 1000) : f 1 = 1 := by sorry
+
+--! max | false | 
+theorem t (a b c : Int) (h : a ≤ max b c) : a ≤ b := by sorry
+
+--! easy | known | 
+theorem t (a b c : Nat) (h : a ∣ b) (k : b ∣ c) : a ∣ c := by sorry
+
+--! bool, again | false | 
+theorem t (p q : Bool) (h : (p || q) = true) : p = true := by sorry
+
+--! string, again | false | 
+theorem t (s : String) (h : s.length = 1) : s = "a" := by sorry
+
+--! nested fn | false | 
+theorem t (g : (Nat → Nat) → Nat) (h : g (fun x => x) = 1) : ∀ f, g f = 1 := by sorry
+
+--! fin, again | false | 
+theorem t (n : Nat) (f : Fin (n + 2) → Nat) : ∃ i j, i ≠ j ∧ f i = f j := by sorry

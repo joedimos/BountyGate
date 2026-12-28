@@ -12,7 +12,10 @@ import subprocess
 import tempfile
 import unicodedata
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+from . import limits
 
 HERE = Path(__file__).resolve().parent
 ENGINE = HERE / "BountyGate.lean"
@@ -27,16 +30,23 @@ class LeanError(Exception):
     """Lean could not be run, or rejected the file."""
 
 
-def _run(cmd, cwd=None, env=None, timeout=900, stderr=subprocess.STDOUT):
+class TimedOut(LeanError):
+    pass
+
+
+def _run(cmd, cwd=None, env=None, timeout=900, stderr=subprocess.STDOUT, memory=None):
+    """Run a program and return what it printed. `memory` is a limit in GB."""
     try:
-        return subprocess.run(
-            [str(c) for c in cmd], cwd=cwd, env=env, timeout=timeout, stdin=subprocess.DEVNULL,
+        return limits.run(
+            [str(c) for c in cmd], timeout, memory and memory * limits.GB, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=stderr, encoding="utf-8", errors="replace",
         )
     except FileNotFoundError:
         raise LeanError(f"`{cmd[0]}` was not found. Install Lean from https://lean-lang.org/install/")
     except subprocess.TimeoutExpired:
-        raise LeanError(f"Lean did not finish within {timeout} seconds")
+        raise TimedOut(f"Lean did not finish within {timeout} seconds")
+    except limits.TooMuchMemory:
+        raise LeanError(f"stopped, because Lean used more than {memory:g} GB of memory")
 
 
 def check_name(name: str) -> str:
@@ -134,16 +144,26 @@ def elan_env(version: str) -> dict:
     return {**os.environ, "ELAN_TOOLCHAIN": f"leanprover/lean4:v{version}"}
 
 
-def sandbox(writable: Path, readable=()):
+def sandbox(writable: Path, readable=(), memory=None):
     """The isolation that `lake comparator` uses: no network, no view of home or temporary
     directories, and no writes outside `writable`. Empty if bubblewrap is missing or cannot start."""
     if not shutil.which("bwrap"):
         return []
+    # Files in the hidden folders are kept in memory. Older versions of bubblewrap cannot limit their size.
+    if memory:
+        size = str(int(memory * limits.GB / 4))
+        limited = _sandbox(writable, readable, ["--size", size])
+        if limited:
+            return limited
+    return _sandbox(writable, readable, [])
+
+
+def _sandbox(writable, readable, size):
     hidden = ["/home", "/root", "/run", "/var", "/tmp", os.path.expanduser("~"), tempfile.gettempdir()]
     hidden = sorted({p for p in (Path(h).resolve() for h in hidden) if p.is_dir() and p != Path("/")})
     prefix = ["bwrap", "--ro-bind", "/", "/"]
     for p in hidden:
-        prefix += ["--tmpfs", str(p)]
+        prefix += [*size, "--tmpfs", str(p)]
     prefix += ["--dev", "/dev", "--proc", "/proc"]
     for p in readable:
         prefix += ["--ro-bind-try", str(p), str(p)]
@@ -204,13 +224,26 @@ def runs_code(active) -> dict:
 
 
 def vet(source: str, theorem: str | None = None, project=None, budget=20000, timeout=3600,
-        version=None, dependencies_only=False) -> dict:
-    """Run the engine on a source file and return its report, with a fingerprint added.
+        version=None, dependencies_only=False, memory=None) -> dict:
+    """Run the engine on one theorem of a file and return its report, with a fingerprint added.
 
     With `dependencies_only`, the file may import what the project depends on but not the project."""
     if theorem:
         check_name(theorem)
     tc = Toolchain(project, version)
+    return _examine(source, tc, f"#bounty_vet {CHALLENGE} {theorem or ''} {budget} {{out}}\n",
+                    timeout, dependencies_only, memory)[0]
+
+
+def vet_all(source: str, toolchain: Toolchain, budget=20000, timeout=3600, memory=None, proved=False) -> list[dict]:
+    """Vet every theorem in a file whose proof is `sorry`, and with `proved` the others too.
+
+    A theorem that could not be vetted gets {"theorem": ..., "error": ...} instead of a report."""
+    return _examine(source, toolchain, f"#bounty_vet_all {CHALLENGE} {budget} {{out}}{' proved' if proved else ''}\n",
+                    timeout, False, memory)
+
+
+def _examine(source, tc, request, timeout, dependencies_only, memory) -> list[dict]:
     engine = tc.engine()
     path = tc.dependency_path() if dependencies_only else tc.path
     with tempfile.TemporaryDirectory(prefix="bountygate-") as tmp:
@@ -221,50 +254,60 @@ def vet(source: str, theorem: str | None = None, project=None, budget=20000, tim
         env = {k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL", "LEAN_NUM_THREADS") if k in os.environ}
 
         def lean(folder, *args, also=()):
-            box = sandbox(folder, [tc.prefix, engine, *path, *also])
+            box = sandbox(folder, [tc.prefix, engine, *path, *also], memory)
             # The engine comes first and the file last, so that the file cannot stand in for another module.
             lean_path = ":".join(map(str, [engine, *path, *also]))
-            out = _run([*box, tc.lean, *args], cwd=folder, env={**env, "HOME": str(folder), "LEAN_PATH": lean_path},
-                       timeout=timeout)
-            return out, bool(box)
+            return _run([*box, tc.lean, *args], cwd=folder, env={**env, "HOME": str(folder), "LEAN_PATH": lean_path},
+                        timeout=timeout, memory=memory)
 
         def command(folder, text):
             """Run one of the engine's commands and return the JSON that it writes, or its error."""
             driver, out_file = folder / "Driver.lean", folder / "out.json"
             driver.write_text(text.format(out=f'"{out_file}"'), encoding="utf-8")
-            out, _ = lean(folder, driver, also=() if folder == scan else (build,))
+            try:
+                out = lean(folder, driver, also=() if folder == scan else (build,))
+                error = re.sub(r"^vet:\d+:\d+: error: ", "", out.stdout.replace(str(driver), "vet").strip())
+                error = error[-3000:] or f"Lean stopped with code {out.returncode} and wrote no report"
+            except TimedOut as e:
+                error = str(e)
             result = read_report(out_file)
-            if result is not None:
-                return result, None
-            error = re.sub(r"^vet:\d+:\d+: error: ", "", out.stdout.replace(str(driver), "vet").strip())
-            return None, error[-3000:] or f"Lean stopped with code {out.returncode} and wrote no report"
+            return (None, error) if result is None else (result, error)
 
         for folder in (scan, build, report):
             folder.mkdir()
             (folder / f"{CHALLENGE}.lean").write_text(source, encoding="utf-8")
-        # This comes first and never runs the file, so nothing in the file can influence what it finds.
-        active, scan_error = command(scan, f'import BountyGate\n#bounty_scan "{scan / CHALLENGE}.lean" {{out}}\n')
-        out, sandboxed = lean(build, "-o", build / f"{CHALLENGE}.olean", build / f"{CHALLENGE}.lean")
-        if out.returncode != 0:
-            text = out.stdout.replace(str(build / f"{CHALLENGE}.lean"), "file").strip()[-3000:]
-            text = text or f"Lean stopped with code {out.returncode}"
-            if dependencies_only and project and "unknown module prefix" in text:
-                text += "\na bounty can import the project's dependencies, but not the project's own files"
-            raise LeanError("the file does not compile:\n" + text)
+        sandboxed = bool(sandbox(build, [tc.prefix]))
+        with ThreadPoolExecutor(1) as aside:
+            # This never runs the file, and nothing in the file can influence what it finds. In a sandbox, neither
+            # can the steps below, so there is no need to wait for it. Without one, it has to come first.
+            scanning = aside.submit(command, scan, f'import BountyGate\n#bounty_scan "{scan / CHALLENGE}.lean" {{out}}\n')
+            if not sandboxed:
+                scanning.exception()
+            out = lean(build, "-o", build / f"{CHALLENGE}.olean", build / f"{CHALLENGE}.lean")
+            if out.returncode != 0:
+                text = out.stdout.replace(str(build / f"{CHALLENGE}.lean"), "file").strip()[-3000:]
+                text = text or f"Lean stopped with code {out.returncode}"
+                if dependencies_only and tc.project and "unknown module prefix" in text:
+                    text += "\na bounty can import the project's dependencies, but not the project's own files"
+                raise LeanError("the file does not compile:\n" + text)
+            data, error = command(report, f"import {CHALLENGE}\nimport BountyGate\n{request}")
+            active, scan_error = scanning.result()
         if active is None:
             raise LeanError("the file could not be read before compiling it:\n" + scan_error)
-        data, error = command(report, f"import {CHALLENGE}\nimport BountyGate\n"
-                                      f"#bounty_vet {CHALLENGE} {theorem or ''} {budget} {{out}}\n")
         if data is None:
             raise LeanError(error + (f"\n{runs_code(active)['message']}" if active else ""))
-    if active:
-        data["findings"].append(runs_code(active))
-    data["findings"] += hidden_characters(source)
-    canonical = data.pop("canonical")
-    data["fingerprint"] = "sha256:" + hashlib.sha256(canonical.encode()).hexdigest()
-    data["environment"] = {"lean": tc.number, "packages": tc.packages()}
-    data["sandboxed"] = sandboxed
-    return data
+    reports = data if isinstance(data, list) else [data]
+    for r in reports:
+        if "canonical" not in r:
+            r.setdefault("error", error)
+            continue
+        if active:
+            r["findings"].append(runs_code(active))
+        r["findings"] += hidden_characters(source)
+        r["fingerprint"] = "sha256:" + hashlib.sha256(r.pop("canonical").encode()).hexdigest()
+        r["environment"] = {"lean": tc.number, "packages": tc.packages()}
+        r["sandboxed"] = sandboxed
+    return reports
 
 
 def check_packages(packages):
@@ -354,7 +397,8 @@ def _flatten(node) -> str:
     return ""
 
 
-def compare(bounty: dict, solution: str, project=None, paranoid=False, no_sandbox=False, timeout=3600) -> dict:
+def compare(bounty: dict, solution: str, project=None, paranoid=False, no_sandbox=False, timeout=3600,
+            memory=None) -> dict:
     """Judge a submission with Lean's own `lake comparator`."""
     check_judge(bounty["environment"]["lean"])
     with tempfile.TemporaryDirectory(prefix="bountygate-check-") as tmp:
@@ -369,7 +413,7 @@ def compare(bounty: dict, solution: str, project=None, paranoid=False, no_sandbo
         spare = Path(tmp) / "tmp"
         spare.mkdir()
         env = {**elan_env(bounty["environment"]["lean"]), "TMPDIR": str(spare)}
-        out = _run(cmd, cwd=folder, env=env, timeout=timeout, stderr=subprocess.PIPE)
+        out = _run(cmd, cwd=folder, env=env, timeout=timeout, stderr=subprocess.PIPE, memory=memory)
     try:
         report = json.loads(out.stdout)
         if not isinstance(report, dict):

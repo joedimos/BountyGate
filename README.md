@@ -22,6 +22,8 @@ You need Python 3.9+ and [Lean](https://lean-lang.org/install/). `vet` works wit
 pip install .
 ```
 
+Once it is on PyPI, that becomes `pip install bountygate`.
+
 ## From statement to payout
 
 ```
@@ -45,9 +47,45 @@ bountygate check bounty.json solution.lean --terms sha256:...
 
 For a statement that imports Mathlib, add `--project path/to/project`, where the project is already built. The bounty file records the exact version of every dependency. A bounty can import the project's dependencies, but not the project's own files, because a solver would not have them.
 
-`vet`, `status` and `check` take `--json`, for use from other programs.
+`vet`, `batch`, `status` and `check` take `--json`, for use from other programs.
 
 Exit codes: 0 for clean, ready or accepted; 1 for blocked, not ready or rejected; 2 for an error, which is never a verdict on a proof.
+
+## Many statements at once
+
+`batch` vets every theorem whose proof is `sorry`, in as many files and folders as you like:
+
+```
+$ bountygate batch problems/
+✓ problems/squares.lean:4  sum_two_squares_mul  clean
+✗ problems/fermat.lean:1  fermat_like  vacuous
+
+2 statements in 2 files: 1 clean, 1 blocked
+```
+
+`--json FILE` saves the full reports and `--markdown FILE` a summary. The exit code is 1 if a statement is blocked (`--fail-on warning` or `never` changes that), and 2 if one could not be vetted. Two entries with the same meaning are pointed out, even if they are written differently.
+
+### On GitHub
+
+This workflow vets the Lean files that a pull request adds or changes, shows each finding next to its line, and posts a summary as a comment:
+
+```yaml
+name: statements
+on: pull_request
+permissions:
+  contents: read
+  pull-requests: write  # for the comment
+jobs:
+  vet:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: joedimos/BountyGate@main
+        with:
+          paths: problems
+```
+
+A pull request from a fork gets a token that cannot comment. The findings are then in the job's summary. **Do not switch to `pull_request_target` to get around that**, because it would run a stranger's Lean code in a job that can write to your repository. For statements that import Mathlib, build your project in an earlier step and pass `project: path/to/project`. All the inputs are in [`action.yml`](action.yml).
 
 ## What `vet` looks for
 
@@ -61,6 +99,7 @@ Exit codes: 0 for clean, ready or accepted; 1 for blocked, not ready or rejected
 | `axiom-in-statement`, `extra-axiom` | the file assumes something it should not |
 | `unfinished-definition`, `unfinished-statement` | `sorry` is hiding in the statement |
 | `bad-witness` | the supplied example does not satisfy the hypotheses |
+| `wrong-example` | an example of yours is false, so a definition does not say what you meant |
 | `unportable-name` | a `private` definition or an unnamed instance, which no submission can reproduce, so nobody could be paid |
 
 Only `trivial` and `known` can be accepted, with `--accept trivial="a warm-up for students"`.
@@ -78,13 +117,30 @@ Only `trivial` and `known` can be accepted, with `--accept trivial="a warm-up fo
 | `nat-subtraction`, `integer-division`, `division-by-zero`, `junk-value` | Lean's convention differs from the usual one, as in 2 - 5 = 0 on ℕ. There is no warning where the hypotheses rule the odd case out, as `b > 0` does for `a / b` |
 | `wrapping-arithmetic` | types such as `Fin n` and `UInt8` start again from 0, so 200 + 100 = 44 |
 | `exists-implies` | `∃ x, P x → Q x` where `∧` was probably meant |
+| `unproved-example` | nobody has shown that an example of yours holds |
 | `already-proved` | the file already contains a proof |
 
-A note called `undocumented-definition` needs no answer: it lists definitions without a docstring, which reviewers will have to work out for themselves.
+Two notes need no answer: `undocumented-definition` lists definitions without a docstring, and `no-example` lists definitions that no example mentions. Reviewers will have to work those out for themselves.
 
 To look for counterexamples, `vet` tries small values for every variable: numbers, lists, functions, relations, propositions, and whatever the constructors of your own types give. `--budget` sets how long it may search.
 
 To answer `no-witness`, add a theorem called `<name>.witness`. The report prints the exact statement to use.
+
+### Examples
+
+A definition can be wrong in a way that no tool can see, because it does not know what you meant. So say what you know about it, in theorems whose names start with `<name>.example`:
+
+```lean
+def IsPrime (n : Nat) : Prop := ∀ m, m ∣ n → m = 1 ∨ m = n
+
+theorem goldbach (n : Nat) (h : n > 2) (even : n % 2 = 0) : ∃ p q, IsPrime p ∧ IsPrime q ∧ n = p + q := by sorry
+
+theorem goldbach.example1 : IsPrime 7 := by sorry
+theorem goldbach.example2 : ¬ IsPrime 9 := by sorry
+theorem goldbach.example3 : ¬ IsPrime 1 := by sorry
+```
+
+`vet` settles them by itself if it can. Here it reports `wrong-example` for the last one, because this definition calls 1 a prime. If it cannot tell, replace the `sorry` with a proof. The examples become part of the bounty file.
 
 ## The bounty file
 
@@ -122,10 +178,10 @@ It does not implement its own judge. It rebuilds the locked statement and hands 
 
 ## Limits
 
-- **A clean report is not proof that the statement is right.** Automation misses subtle contradictions, such as ones that take induction to see, and it cannot know what you intended. That is what the reviews are for.
+- **A clean report is not proof that the statement is right.** Automation misses subtle contradictions and false claims, and it cannot know what you intended. That is what the reviews are for.
 - **Lean files can run code while they compile, and that code can forge a report.** So `vet` first reads the file without running it and reports `runs-code` if it finds anything that could. Do not accept that warning for a file from someone you do not trust. The check errs on the side of reporting, but it is new, and nobody else has tried to break it yet. If strangers can post bounties, also run `vet` on your own server in a throwaway container.
 - **The sandbox needs `bubblewrap`.** With it, code in a file has no network, cannot see home directories, gets no environment variables beyond `PATH` and the locale, and can only write to a temporary folder. Without it, `vet` prints a warning and the code runs with your permissions.
-- **Memory and disk are not limited.** `--timeout` bounds the time, and a submission that runs out of it exits with 2, not 1. If strangers submit proofs, run `check` in a container or systemd scope with a memory limit. A submission that exceeds the limit is rejected, so leave honest ones enough room.
+- **Limits on time and memory.** `--timeout` bounds the time. On Linux, `--memory` bounds the memory that Lean and everything it starts may use together, by default 80% of the machine. A file that exceeds either exits with 2, which is no verdict. Memory is measured five times a second, so a program can go over for a moment. Disk use is not limited, except in the sandbox's own `/tmp`.
 - **It does not handle money.** The reward is a label.
 
 ## Tests
@@ -134,7 +190,7 @@ It does not implement its own judge. It rebuilds the locked statement and hands 
 python3 -m unittest discover tests
 ```
 
-`tests/test_bounty.py` covers the rules about the bounty file and needs no Lean. `tests/test_corpus.py` vets the statements in `tests/corpus`, well over a hundred good and bad ones, and compares the findings. If `vet` gets one of yours wrong, add it there. Run the rest as an ordinary user, because the judge is not meant to run as root and its tests are skipped there. On Ubuntu 24.04 and later, `bubblewrap` may need `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`. Set `BOUNTYGATE_MATHLIB` to a built project that depends on Mathlib to include the Mathlib tests.
+`tests/test_bounty.py` covers the rules about the bounty file, and `tests/test_batch.py` vetting many files. Neither needs Lean, apart from two tests that are skipped without it. `tests/test_corpus.py` vets the statements in `tests/corpus`, well over a hundred good and bad ones, and compares the findings. If `vet` gets one of yours wrong, add it there. Run the rest as an ordinary user, because the judge is not meant to run as root and its tests are skipped there. On Ubuntu 24.04 and later, `bubblewrap` may need `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`. Set `BOUNTYGATE_MATHLIB` to a built project that depends on Mathlib to include the Mathlib tests.
 
 CI runs them on Lean 4.35.0, 4.37.0, 4.37.1 with Mathlib 4.37.1, and the latest stable release, which it also checks every week. The Mathlib tests use its core tactic modules, not the whole library, so expect `vet` to be slower with `import Mathlib`.
 

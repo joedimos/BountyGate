@@ -28,7 +28,33 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: pip install jsonschema
-      - run: python -m unittest -v tests/test_bounty.py
+      - run: python -m unittest -v tests/test_bounty.py tests/test_batch.py
+
+  action:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - name: Collect statements, one of them with a hostile file name
+        run: |
+          mkdir -p "try/sub folder"
+          cp tests/problems/good.lean "try/sub folder/"
+          cp tests/problems/vacuous.lean 'try/$(touch pwned).lean'
+      - id: vet
+        uses: ./
+        with:
+          paths: try
+          changed-only: "false"
+          lean-version: v4.37.1
+          fail-on: never
+      - name: It found the one bad statement and ran nothing from the names
+        env:
+          BLOCKED: ${{ steps.vet.outputs.blocked }}
+          REPORT: ${{ steps.vet.outputs.json }}
+        run: |
+          test "$BLOCKED" = 1
+          test ! -e pwned
+          python3 -c 'import json, sys; s = json.load(open(sys.argv[1]))["summary"]; assert (s["files"], s["clean"]) == (2, 1), s' "$REPORT"
 
   lean:
     runs-on: ubuntu-24.04
@@ -94,7 +120,7 @@ jobs:
           cd tests
           python3 -m unittest -v test_corpus > "$RUNNER_TEMP/corpus.log" 2>&1 & corpus=$!
           status=0
-          python3 -m unittest -v test_bounty test_bountygate || status=1
+          python3 -m unittest -v test_bounty test_batch test_bountygate || status=1
           wait $corpus || status=1
           cat "$RUNNER_TEMP/corpus.log"
           exit $status

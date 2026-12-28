@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased
+
+### Many statements at once
+
+- New command `batch` vets every theorem whose proof is `sorry` in many files and folders, points out statements that mean the same, and writes a summary for people, programs or GitHub.
+- A GitHub Action (`action.yml`) vets the Lean files in a pull request, shows the findings next to the code and comments on the pull request.
+- A workflow publishes releases to PyPI, once PyPI has been told to trust it.
+
+### Vetting
+
+To measure this, 34 new statements were written after the engine was finished and tried once on both versions. Of the 22 broken ones, `vet` gave the right findings for 18, and 0.4.0 for 15. Of the 12 good ones, both handled 11 without a false alarm. The causes of the misses have been fixed since, and all 34 are in `tests/corpus`, together with the ones that 0.4.0 missed.
+
+- `vacuous` finds contradictions that take induction, such as a sequence of natural numbers that always goes down, or one that always goes up and stays below a bound.
+- `false` covers more claims about swapped quantifiers, trees, primes and squares.
+- You can state examples of what your definitions should accept and refuse, in theorems called `<name>.example1` and so on. `vet` settles them, with the new findings `wrong-example`, `unproved-example` and `no-example`.
+- Division that comes out even, as in `if n % 2 = 0 then n / 2 else ...`, no longer gets a warning.
+- Tactics run side by side, and a file is scanned while it compiles.
+
+### Limits
+
+- `--memory` stops Lean when it and everything it started use more than that many GB, by default 80% of the machine. This needs Linux.
+- When time runs out, everything that Lean started is stopped too.
+
 ## 0.4.0
 
 This release came out of testing every part of the tool against a large set of statements, damaged files and submissions. Bounties and reviews from 0.3.1 stay valid, and fingerprints are unchanged. `check` may now refuse an older bounty, if `vet` has since learned that its statement is false.

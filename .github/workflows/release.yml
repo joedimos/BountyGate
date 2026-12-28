@@ -1,0 +1,45 @@
+# Publishes to PyPI when a release is published on GitHub. PyPI trusts this workflow directly, so there is
+# no password to store. It has to be told once: https://docs.pypi.org/trusted-publishers/
+# with owner `joedimos`, repository `BountyGate`, workflow `release.yml` and environment `pypi`.
+name: release
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: The tag has to match the version
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: test "$TAG" = "v$(python -c 'import bountygate; print(bountygate.__version__)')"
+      - run: python -m unittest tests/test_bounty.py tests/test_batch.py
+      - run: pip install build twine && python -m build && twine check --strict dist/*
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist/
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1

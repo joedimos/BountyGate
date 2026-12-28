@@ -83,12 +83,15 @@ class Vet(unittest.TestCase):
         self.assertEqual(r["hypotheses"]["status"], "satisfiable")
 
     def test_witness_must_be_complete_and_on_topic(self):
-        base = (PROBLEMS / "good.lean").read_text()
-        unfinished = base.replace("⟨0, 0, ⟨0, 0, rfl⟩, ⟨0, 0, rfl⟩, trivial⟩", "sorry")
-        self.assertIn("bad-witness", codes(vet(source=unfinished), "blocker"))
-        head = base[:base.index("theorem sum_two_squares_mul.witness")]
-        off_topic = head + "theorem sum_two_squares_mul.witness : True := trivial\n"
-        self.assertIn("bad-witness", codes(vet(source=off_topic), "blocker"))
+        # The search does not try numbers this large, so here it takes the author to show that the hypothesis can hold.
+        base = "theorem t (f : Nat → Nat) (n : Nat) (h : n > 5000) (k : f n = n) : f (f n + 1) = n + 1 ∨ f 0 < n := by sorry\n"
+        self.assertIn("no-witness", codes(vet(source=base), "warning"))
+        head = "theorem t.witness : ∃ (f : Nat → Nat), ∃ (n : Nat), ∃ (h : n > 5000), ∃ (k : f n = n), True := "
+        good = vet(source=base + head + "⟨fun x => x, 5001, by decide, rfl, trivial⟩\n")
+        self.assertEqual((worrying(good), good["hypotheses"]["status"]), (set(), "satisfiable"))
+        for bad in (head + "sorry\n", "theorem t.witness : True := trivial\n"):
+            with self.subTest(bad):
+                self.assertIn("bad-witness", codes(vet(source=base + bad), "blocker"))
 
     def test_already_proved(self):
         r = vet(source="theorem t (f : Nat → Nat) (h : ∀ n, f (n+1) = f n) : ∀ n, f n = f 0 := by\n"
@@ -102,6 +105,26 @@ class Vet(unittest.TestCase):
             vet(source="theorem a : True := trivial\ntheorem b : True := trivial")
         with self.assertRaisesRegex(lean.LeanError, "not a Lean name"):
             vet("good", theorem='t 1 "/tmp/x"')
+
+    def test_examples(self):
+        source = ("def IsPrime (n : Nat) : Prop := n > 1 ∧ ∀ m, m ∣ n → m = 1 ∨ m = n\n"
+                  "def lost (f : Nat → Nat) : Prop := ∀ n, ∃ m, f m > f n + n\n"
+                  "theorem goldbach (n : Nat) (h : n > 2) (e : n % 2 = 0) : ∃ p q, IsPrime p ∧ IsPrime q ∧ n = p + q := by sorry\n"
+                  "theorem goldbach.example1 : IsPrime 7 := by sorry\n"
+                  "theorem goldbach.example2 : ¬ IsPrime 9 := by sorry\n")
+        r = vet(source=source)
+        self.assertEqual(worrying(r), set())
+        self.assertEqual([(e["name"], e["status"]) for e in r["examples"]],
+                         [("goldbach.example1", "holds"), ("goldbach.example2", "holds")])
+        self.assertNotIn("no-example", codes(r))
+        bad = vet(source=source.replace("n > 1 ∧", "n > 0 ∧") + "theorem goldbach.example3 : ¬ IsPrime 1 := by sorry\n")
+        self.assertEqual(codes(bad, "blocker"), {"wrong-example"})
+        hard = "theorem goldbach.example_hard : lost (fun n => n * n % 1000003) ∨ lost (fun n => n ^ n % 7) := by "
+        self.assertEqual(codes(vet(source=source + hard + "sorry\n"), "warning"), {"unproved-example"})
+        # An example does not change what has to be proved.
+        without = vet(source=source.split("theorem goldbach.example1")[0])
+        self.assertEqual(r["fingerprint"], without["fingerprint"])
+        self.assertIn("no-example", codes(without, "info"))
 
     def test_finds_the_theorem_left_to_prove(self):
         goal = "(f : Nat → Nat) : f 0 = f 1 := by sorry\n"

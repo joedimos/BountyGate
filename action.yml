@@ -1,0 +1,113 @@
+name: Vet Lean statements
+description: Look for contradictions, false claims and misleading conventions in Lean statements that somebody will be asked to prove
+branding:
+  icon: shield
+  color: blue
+
+inputs:
+  paths:
+    description: Files and folders to vet, separated by spaces or line breaks
+    default: "."
+  changed-only:
+    description: On a pull request, only vet the Lean files in these paths that it adds or changes
+    default: "true"
+  project:
+    description: A built Lake project whose Lean version and dependencies to use, for statements that import Mathlib
+    default: ""
+  lean-version:
+    description: The Lean to install if there is none, such as v4.37.1
+    default: stable
+  fail-on:
+    description: "What fails the job: blocker, warning or never"
+    default: blocker
+  arguments:
+    description: More arguments for `bountygate batch`, such as --budget 5000 --memory 8
+    default: ""
+  comment:
+    description: Post the findings on the pull request
+    default: "true"
+  token:
+    description: Used to list the changed files and to post the comment, which needs `pull-requests` write permission
+    default: ${{ github.token }}
+
+outputs:
+  json:
+    description: The file with the full reports
+    value: ${{ steps.vet.outputs.json }}
+  blocked:
+    description: The number of statements with a blocker
+    value: ${{ steps.vet.outputs.blocked }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install bubblewrap and Lean
+      shell: bash
+      env:
+        LEAN_VERSION: ${{ inputs.lean-version }}
+      run: |
+        # Lean files can run code while they compile, so nothing here may run without the sandbox.
+        if [ "$RUNNER_OS" != Linux ]; then
+          echo "::error::This action needs a Linux runner, because its sandbox does"
+          exit 1
+        fi
+        command -v bwrap > /dev/null || { sudo apt-get update -q; sudo apt-get install -yq bubblewrap; }
+        # Ubuntu 24.04 stops ordinary users from creating the namespaces that bubblewrap needs.
+        if ! bwrap --ro-bind / / --unshare-all true; then
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          bwrap --ro-bind / / --unshare-all true
+        fi
+        if ! command -v lean > /dev/null; then
+          curl -sSfL https://github.com/leanprover/elan/releases/latest/download/elan-x86_64-unknown-linux-gnu.tar.gz | tar -xz -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/elan-init" -y --no-modify-path --default-toolchain "leanprover/lean4:$LEAN_VERSION"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+        fi
+
+    - name: Find the statements
+      id: find
+      shell: bash
+      env:
+        PATHS: ${{ inputs.paths }}
+        CHANGED_ONLY: ${{ inputs.changed-only }}
+        PULL_REQUEST: ${{ github.event.pull_request.number }}
+        GH_TOKEN: ${{ inputs.token }}
+      run: |
+        # Names come from the pull request, so they are kept in a file and never become part of a command.
+        list="$RUNNER_TEMP/bountygate-files"
+        if [ "$CHANGED_ONLY" = true ] && [ -n "$PULL_REQUEST" ]; then
+          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PULL_REQUEST/files" \
+            -q '.[] | select(.status != "removed") | .filename' > "$list.changed"
+        else
+          rm -f "$list.changed"
+        fi
+        PYTHONPATH="$GITHUB_ACTION_PATH" python3 -m bountygate.action find "$list" $PATHS
+
+    - name: Vet them
+      id: vet
+      shell: bash
+      env:
+        PROJECT: ${{ inputs.project }}
+        FAIL_ON: ${{ inputs.fail-on }}
+        ARGUMENTS: ${{ inputs.arguments }}
+      run: |
+        PYTHONPATH="$GITHUB_ACTION_PATH" python3 -m bountygate.action vet "$RUNNER_TEMP/bountygate-files" \
+          --github --fail-on "$FAIL_ON" ${PROJECT:+--project "$PROJECT"} $ARGUMENTS
+
+    - name: Comment on the pull request
+      if: always() && inputs.comment == 'true' && github.event.pull_request.number && steps.vet.outputs.markdown
+      shell: bash
+      env:
+        MARKDOWN: ${{ steps.vet.outputs.markdown }}
+        PULL_REQUEST: ${{ github.event.pull_request.number }}
+        GH_TOKEN: ${{ inputs.token }}
+      run: |
+        comments="repos/$GITHUB_REPOSITORY/issues/$PULL_REQUEST/comments"
+        old=$(gh api --paginate "$comments" -q '.[] | select(.user.type == "Bot" and (.body | startswith("<!-- bountygate -->"))) | .id' | head -n 1) || true
+        if [ -n "$old" ]; then
+          target=(--method PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$old")
+        else
+          target=("$comments")
+        fi
+        # A pull request from a fork gets a token that cannot comment. The job's summary has the same text.
+        gh api "${target[@]}" -F "body=@$MARKDOWN" --silent ||
+          echo "::notice::BountyGate could not comment on this pull request. Its report is in the job's summary."
