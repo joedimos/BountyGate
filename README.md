@@ -134,7 +134,7 @@ It does not implement its own judge. It rebuilds the locked statement and hands 
 python3 -m unittest discover tests
 ```
 
-`tests/test_bounty.py` covers the rules about the bounty file and needs no Lean. `tests/corpus` holds well over a hundred statements, good and bad, with the findings that each one should get. If `vet` gets one of yours wrong, add it there. Run the rest as an ordinary user, because the judge is not meant to run as root and its tests are skipped there. On Ubuntu 24.04 and later, `bubblewrap` may need `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`. Set `BOUNTYGATE_MATHLIB` to a built project that depends on Mathlib to include the Mathlib tests.
+`tests/test_bounty.py` covers the rules about the bounty file and needs no Lean. `tests/test_corpus.py` vets the statements in `tests/corpus`, well over a hundred good and bad ones, and compares the findings. If `vet` gets one of yours wrong, add it there. Run the rest as an ordinary user, because the judge is not meant to run as root and its tests are skipped there. On Ubuntu 24.04 and later, `bubblewrap` may need `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`. Set `BOUNTYGATE_MATHLIB` to a built project that depends on Mathlib to include the Mathlib tests.
 
 CI runs them on Lean 4.35.0, 4.37.0, 4.37.1 with Mathlib 4.37.1, and the latest stable release, which it also checks every week. The Mathlib tests use its core tactic modules, not the whole library, so expect `vet` to be slower with `import Mathlib`.
 

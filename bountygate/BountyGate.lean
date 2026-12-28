@@ -467,7 +467,7 @@ def totalised : List (Name × String) := [
   (`InfSet.sInf, "over the reals, `sInf` of an empty or unbounded set is 0; over ℕ the empty case is 0"),
   (`iSup, "over the reals, `⨆` of an unbounded family is 0"),
   (`iInf, "over the reals, `⨅` of an unbounded family is 0"),
-  (`limUnder, "`limUnder` is an arbitrary value when there is no limit"),
+  (`Filter.limUnder, "`limUnder` is an arbitrary value when there is no limit"),
   (`Nat.floor, "`⌊x⌋₊` is 0 when x is negative"),
   (`Nat.ceil, "`⌈x⌉₊` is 0 when x is negative"),
   (`Int.toNat, "`Int.toNat x` is 0 when x is negative"),

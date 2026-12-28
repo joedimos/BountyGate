@@ -68,7 +68,8 @@ jobs:
             Mathlib.Tactic.Linarith Mathlib.Tactic.NormNum Mathlib.Tactic.Positivity Mathlib.Tactic.Ring
             Mathlib.Algebra.Group.End Mathlib.Analysis.Real.Sqrt Mathlib.Algebra.Polynomial.Degree.Defs Mathlib.Data.Set.Card
             Mathlib.LinearAlgebra.Dimension.Finrank Mathlib.Analysis.Calculus.IteratedDeriv.Defs
-            Mathlib.Analysis.SpecialFunctions.Pow.Real Mathlib.Analysis.SpecialFunctions.Trigonometric.Inverse
+            Mathlib.Analysis.SpecialFunctions.Log.Base Mathlib.Analysis.SpecialFunctions.Pow.Real
+            Mathlib.Analysis.SpecialFunctions.Trigonometric.Inverse
             Mathlib.MeasureTheory.Integral.IntervalIntegral.Basic
         run: |
           mkdir "$RUNNER_TEMP/project"
@@ -88,4 +89,12 @@ jobs:
       - name: Test
         env:
           BOUNTYGATE_REQUIRE_JUDGE: "1"
-        run: python3 -m unittest discover -v tests
+        # Side by side, because the statements in tests/corpus take about as long as everything else.
+        run: |
+          cd tests
+          python3 -m unittest -v test_corpus > "$RUNNER_TEMP/corpus.log" 2>&1 & corpus=$!
+          status=0
+          python3 -m unittest -v test_bounty test_bountygate || status=1
+          wait $corpus || status=1
+          cat "$RUNNER_TEMP/corpus.log"
+          exit $status
