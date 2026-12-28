@@ -22,8 +22,6 @@ You need Python 3.9+ and [Lean](https://lean-lang.org/install/). `vet` works wit
 pip install .
 ```
 
-Once it is on PyPI, that becomes `pip install bountygate`.
-
 ## From statement to payout
 
 ```
@@ -156,7 +154,7 @@ bountygate lock problem.lean --informal @problem.txt
 `opinion` asks a language model. The model first gets only the Lean, without comments and without the name of the theorem, and says what it states. Only then does it see the problem in words, and looks for differences:
 
 ```
-pip install 'bountygate[opinion]'
+pip install '.[opinion]'
 ant auth login   # or set ANTHROPIC_API_KEY, ant CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart
 bountygate opinion bounty.json --model MODEL
 bountygate opinion problem.lean --informal @problem.txt --model MODEL
@@ -233,13 +231,23 @@ bountygate submissions bounty.json --receipt sha256:...
 - Every line of the log contains the hash of the line before it. A host who rewrites the log can still make a consistent new one, but a solver's receipt will not be in it. Publish the log, or its `head`, after every change. The times are the host's word.
 - A seal is tied to the solver's name, the terms and the exact text of the solution.
 
+## A site for bounties
+
+A folder of bounty files is enough to run a public list of them. `site` checks the folder and turns it into web pages, with a page for each bounty: the problem in words and in Lean, the examples, the reviews, the submissions, and how to take part.
+
+```
+bountygate site bounties/ -o public/ --title "Lean bounties"
+```
+
+It refuses files that were edited after locking, logs that do not add up, and two open bounties for the same statement. [`docs/platform.md`](docs/platform.md) shows how to run this from a Git repository, where people propose bounties in pull requests and GitHub checks and publishes them. It also says what such a site leaves to you, above all the money.
+
 ## Limits
 
 - **A clean report is not proof that the statement is right.** Automation misses subtle contradictions and false claims, and it cannot know what you intended. That is what the reviews are for.
 - **Lean files can run code while they compile, and that code can forge a report.** So `vet` first reads the file without running it and reports `runs-code` if it finds anything that could. Do not accept that warning for a file from someone you do not trust. The check errs on the side of reporting, but it is new, and nobody else has tried to break it yet. If strangers can post bounties, also run `vet` on your own server in a throwaway container.
 - **The sandbox needs `bubblewrap`.** With it, code in a file has no network, cannot see home directories, gets no environment variables beyond `PATH` and the locale, and can only write to a temporary folder. Without it, `vet` prints a warning and the code runs with your permissions.
 - **Limits on time and memory.** `--timeout` bounds the time. On Linux, `--memory` bounds the memory that Lean and everything it starts may use together, by default 80% of the machine. A file that exceeds either exits with 2, which is no verdict. Memory is measured five times a second, so a program can go over for a moment. Disk use is not limited, except in the sandbox's own `/tmp`.
-- **It does not handle money.** The reward is a label.
+- **It does not handle money.** The reward is a label, and `lock --payment URL` only stores a link.
 
 ## Tests
 

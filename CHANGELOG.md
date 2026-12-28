@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.5.0
+
+Bounties and reviews from 0.4.0 stay valid, and fingerprints are unchanged. `check` may now refuse an older bounty, if `vet` has since learned that its statement is false.
 
 ### Many statements at once
 
@@ -28,6 +30,11 @@ To measure this, 34 new statements were written after the engine was finished an
 - `seal`, `submit`, `reveal` and `submissions` settle who was first, without a solver having to show a proof before their claim to it is on record. The log of submissions shows if it was changed.
 - `lock --deadline` and `--reveal-days` set the time for that.
 - `check --sign` signs a verdict, and `verify` checks one.
+
+### A site for bounties
+
+- `site` checks a folder of bounties and makes web pages from it. `docs/platform.md` shows how to run a platform from a Git repository with that. It links to a payment page if there is one, and never handles money.
+- `lock --payment` stores that link.
 
 ### Limits
 

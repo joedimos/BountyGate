@@ -14,7 +14,7 @@ import sys
 import traceback
 from pathlib import Path
 
-from . import __version__, batch, lean, limits, opinion, signing, submissions
+from . import __version__, batch, lean, limits, opinion, signing, site, submissions
 from .bounty import (
     SCHEMA,
     alone,
@@ -25,6 +25,7 @@ from .bounty import (
     is_signed,
     load,
     person,
+    printable,
     problems,
     save,
     signed_text,
@@ -32,11 +33,6 @@ from .bounty import (
 )
 
 MARK = {"blocker": "✗", "warning": "!", "info": "·"}
-
-
-def printable(text: str) -> str:
-    """Without the characters that could redraw the terminal."""
-    return "".join(c if c.isprintable() or c in "\n\t" else "\N{REPLACEMENT CHARACTER}" for c in text)
 
 
 def say(text="", file=None):
@@ -207,6 +203,10 @@ def cmd_lock(a) -> int:
         optional["deadline"] = submissions.show_time(end)
     if a.reveal_days:
         optional["reveal_days"] = a.reveal_days
+    if a.payment:
+        if not site.is_web_address(a.payment):
+            raise lean.LeanError("--payment should be an https:// address")
+        optional["payment"] = a.payment
     axioms = lean.check_axioms(a.axiom or lean.STANDARD_AXIOMS)
     source = read(a.file)
     r = lean.vet(source, a.theorem, a.project, a.budget, a.timeout, dependencies_only=True, memory=memory_limit(a))
@@ -293,6 +293,8 @@ def cmd_status(a) -> int:
         say(f"  example: {e['statement']}" + ("" if e["status"] == "holds" else f" ({e['status']})"))
     if "deadline" in b:
         say(f"  deadline: {b['deadline']}")
+    if "payment" in b:
+        say(f"  payment: {b['payment']}")
     show_axioms(b)
     for code, reason in b["accepted"].items():
         say(f"  ! accepted {code}: \"{reason}\"")
@@ -303,6 +305,17 @@ def cmd_status(a) -> int:
         say(f"  - {p}")
     say("NOT READY" if todo else "READY to publish")
     return 1 if todo else 0
+
+
+def vet_again(a, b: dict) -> list[str]:
+    """Why the locked statement should not have been locked. The findings in the file are only what the file says."""
+    now = lean.vet(b["source"], b["theorem"], a.project, b["vet"].get("budget", 20000), a.timeout,
+                   version=b["environment"]["lean"], dependencies_only=True, memory=memory_limit(a))
+    if now["fingerprint"] != b["fingerprint"]:
+        raise lean.LeanError("the locked source no longer matches its fingerprint, so the file was edited")
+    # Code that nobody has accepted can also forge what this second look says.
+    return [f"{f['code']}: {f['message']}" for f in now["findings"]
+            if is_hard_blocker(f) or (f["code"] == "runs-code" and "runs-code" not in b["accepted"])]
 
 
 def judge(a, b: dict, solution: str) -> dict:
@@ -317,18 +330,10 @@ def judge(a, b: dict, solution: str) -> dict:
     todo = problems(b, a.signers)
     if todo and not a.even_if_not_ready:
         raise lean.LeanError("this bounty is not ready, so nothing can be paid on it: " + "; ".join(todo))
-    packages = b["environment"]["packages"]
-    if packages and not a.project:
+    if b["environment"]["packages"] and not a.project:
         raise lean.LeanError("this bounty has dependencies: pass --project with a built copy of them")
     if not a.trust_lock:
-        now = lean.vet(b["source"], b["theorem"], a.project, b["vet"].get("budget", 20000), a.timeout,
-                       version=b["environment"]["lean"], dependencies_only=True, memory=memory_limit(a))
-        if now["fingerprint"] != b["fingerprint"]:
-            raise lean.LeanError("the locked source no longer matches its fingerprint, so the file was edited")
-        # The findings in the file are only what the file says. Look again before money depends on them.
-        # Code that nobody has accepted can also forge what this second look says.
-        found = [f"{f['code']}: {f['message']}" for f in now["findings"]
-                 if is_hard_blocker(f) or (f["code"] == "runs-code" and "runs-code" not in b["accepted"])]
+        found = vet_again(a, b)
         if found and not a.even_if_not_ready:
             raise lean.LeanError("this bounty does not pass vetting, so nothing can be paid on it: " + "; ".join(found))
     r = lean.compare(b, solution, a.project, a.paranoid, a.inadvisably_no_sandbox, a.timeout, memory_limit(a))
@@ -484,6 +489,37 @@ def cmd_submissions(a) -> int:
     return 0 if now["final"] else 1
 
 
+def cmd_site(a) -> int:
+    items, wrong = site.read_folder(a.folder, a.signers)
+    new = [i.name for i in items]
+    if a.before:
+        new, more, added = site.changes(a.before, a.folder)
+        wrong += more
+        for line in added:
+            say(f"  + {line}")
+    if a.vet:
+        for item in items:
+            if item.name in new and not item.wrong:
+                say(f"vetting {item.name}")
+                try:
+                    if item.bounty["environment"]["packages"] and not a.project:
+                        raise lean.LeanError("this bounty has dependencies: pass --project with a built copy of them")
+                    wrong += [f"{item.name}: {w}" for w in vet_again(a, item.bounty)]
+                except lean.LeanError as e:
+                    wrong.append(f"{item.name}: {e}")
+    for w in wrong:
+        say(f"  ✗ {w}")
+    for i in items:
+        say(f"  {i.state:8} {i.name}  {i.title}")
+    if wrong:
+        say(f"{count(len(wrong), 'problem')} to fix" + (", so nothing was written" if a.output else ""))
+        return 1
+    if a.output:
+        site.write(items, a.output, a.title)
+        say(f"wrote {Path(a.output) / 'index.html'}")
+    return 0
+
+
 def positive(text: str) -> int:
     if int(text) < 1:
         raise argparse.ArgumentTypeError("should be at least 1")
@@ -536,6 +572,7 @@ def build_parser() -> argparse.ArgumentParser:
             q.add_argument("--reviews", type=not_negative, default=2, help="approving reviews needed (default 2)")
             q.add_argument("--deadline", metavar="DATE", help="when the last seal is taken, as in 2030-12-31 or 2030-12-31T18:00Z")
             q.add_argument("--reveal-days", type=positive, metavar="N", help="days between handing in a seal and showing the proof (default 14)")
+            q.add_argument("--payment", metavar="URL", help="where the reward is held or paid, such as a page at a payment provider")
             q.add_argument("--accept", action="append", metavar="CODE=REASON")
             q.add_argument("--axiom", action="append", help="allowed axiom, instead of the standard three (repeat)")
             q.add_argument("--force", action="store_true", help="replace an existing bounty file and its reviews")
@@ -634,6 +671,16 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--json", action="store_true")
     logged(q)
     q.set_defaults(fn=cmd_submissions)
+
+    q = sub.add_parser("site", help="check a folder of bounties, and make web pages from it")
+    q.add_argument("folder")
+    q.add_argument("-o", "--output", metavar="FOLDER", help="write the pages there (without it, only check)")
+    q.add_argument("--title", default="Lean bounties", help="the name of the site")
+    q.add_argument("--before", metavar="FOLDER", help="an earlier copy: refuse if entries in a log of submissions were lost since")
+    q.add_argument("--vet", action="store_true", help="vet each bounty again (with --before, only new and changed ones)")
+    lean_options(q)
+    signed_only(q)
+    q.set_defaults(fn=cmd_site)
     return p
 
 

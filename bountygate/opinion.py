@@ -96,7 +96,7 @@ def connect():
     try:
         import anthropic
     except ImportError:
-        raise LeanError("a second opinion needs one more package: pip install 'bountygate[opinion]' (Python 3.10 or later)") from None
+        raise LeanError("a second opinion needs one more package: pip install 'anthropic>=2' (Python 3.10 or later)") from None
     return anthropic
 
 

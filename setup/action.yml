@@ -1,0 +1,21 @@
+name: Install bountygate
+description: Put `bountygate`, Lean and a working sandbox on a runner, for workflows that run the commands themselves
+
+inputs:
+  lean-version:
+    description: The Lean to install if there is none, such as v4.37.1
+    default: stable
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        LEAN_VERSION: ${{ inputs.lean-version }}
+      run: |
+        bash "$GITHUB_ACTION_PATH/install.sh"
+        bin="$RUNNER_TEMP/bountygate-bin"
+        mkdir -p "$bin"
+        printf '#!/bin/bash\nPYTHONPATH=%q exec python3 -m bountygate "$@"\n' "$(dirname "$GITHUB_ACTION_PATH")" > "$bin/bountygate"
+        chmod +x "$bin/bountygate"
+        echo "$bin" >> "$GITHUB_PATH"
