@@ -25,6 +25,11 @@ To measure this, 34 new statements were written after the engine was finished an
 - `lock --informal` stores the problem in ordinary words in the bounty file. `status` shows it next to the Lean and the examples.
 - New command `opinion` asks a language model what the Lean says, and whether that is the problem in words. It is optional, needs an extra package and an API account, and never counts as a review.
 
+### Security
+
+- `check` no longer lets a bounty file choose how hard the second vetting looks. A file with a tiny `budget` could hide that its statement is false.
+- `check` refuses a file that shows reviewers another statement, or other definitions, than the ones in its Lean source.
+
 ### Submissions
 
 - `seal`, `submit`, `reveal` and `submissions` settle who was first, without a solver having to show a proof before their claim to it is on record. The log of submissions shows if it was changed.

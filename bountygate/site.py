@@ -89,10 +89,15 @@ def read_folder(folder, signers=None, at: dt.datetime | None = None) -> tuple[li
     for same in by_statement.values():
         for item in same:
             item.same = [other for other in same if other is not item]
-        # Paying twice for one proof is what this is about, so bounties that are over do not matter.
-        alive = [i.name for i in same if i.state not in ("won", "closed")]
-        if len(alive) > 1:
-            wrong.append("the same statement in " + " and ".join(alive))
+        # Nobody should pay twice for one proof, or for a proof that is public already. A bounty that closed without
+        # a proof can be offered again.
+        alive = [i for i in same if i.state not in ("won", "closed")]
+        clash = alive + [i for i in same if i.state == "won"]
+        if alive and len(clash) > 1:
+            wrong.append("the same statement in " + " and ".join(
+                i.name + (" (solved already)" if i.state == "won" else "") for i in clash))
+        elif len({i.terms for i in same}) < len(same):
+            wrong.append("the same bounty more than once, in " + " and ".join(i.name for i in same))
     for path in sorted(folder.rglob("*.log.jsonl")):
         if not path.with_name(path.name[:-len(".log.jsonl")] + ".json").exists():
             wrong.append(f"{path.relative_to(folder).as_posix()}: there is no bounty for this log")

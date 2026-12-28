@@ -147,6 +147,10 @@ class Submissions(Case):
             self.ok("lock", source, "-o", out, "--deadline", "2030-06-30", "--reveal-days", "5")
         b = bounty.load(out)
         self.assertEqual((b["deadline"], b["reveal_days"]), ("2030-06-30T23:59:59Z", 5))
+        with mock.patch.object(lean, "vet", return_value=report()):
+            self.refused("at most 365", "lock", source, "-o", out, "--force", "--reveal-days", "366")
+        bounty.save(out, {**b, "reveal_days": 10**12})
+        self.refused("at most 365", "status", out)
         self.assertNotEqual(bounty.terms(b), bounty.terms({**b, "reveal_days": 6}))
 
     def test_only_a_ready_bounty_takes_seals(self):

@@ -46,7 +46,7 @@ def verdict(report: dict) -> str:
     return "blocked" if "blocker" in found else "warnings" if "warning" in found else "clean"
 
 
-def vet_files(files, project=None, budget=20000, timeout=3600, memory=None, jobs=None, proved=False,
+def vet_files(files, project=None, budget=lean.BUDGET, timeout=3600, memory=None, jobs=None, proved=False,
               progress=lambda results: None) -> dict:
     """Vet every theorem in every file whose proof is `sorry`, and with `proved` the others too. `progress` is called with the results of each file, in order."""
     toolchain = lean.Toolchain(project)

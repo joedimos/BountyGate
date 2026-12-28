@@ -202,6 +202,8 @@ def cmd_lock(a) -> int:
             raise lean.LeanError(f"the deadline {a.deadline} has passed")
         optional["deadline"] = submissions.show_time(end)
     if a.reveal_days:
+        if a.reveal_days > 365:
+            raise lean.LeanError("--reveal-days can be at most 365, because a payout may have to wait that long")
         optional["reveal_days"] = a.reveal_days
     if a.payment:
         if not site.is_web_address(a.payment):
@@ -307,15 +309,27 @@ def cmd_status(a) -> int:
     return 1 if todo else 0
 
 
-def vet_again(a, b: dict) -> list[str]:
-    """Why the locked statement should not have been locked. The findings in the file are only what the file says."""
-    now = lean.vet(b["source"], b["theorem"], a.project, b["vet"].get("budget", 20000), a.timeout,
+def vet_again(a, b: dict, strict=False) -> list[str]:
+    """Why the locked statement should not have been locked. What vetting reported is only what the file says.
+
+    A version of this tool that has learned to give a new warning should not void old bounties, so warnings only
+    count if `strict`."""
+    # Whoever wrote the file chose its budget, and with a tiny one hardly anything is found.
+    budget = max(b["vet"].get("budget", 0), lean.BUDGET)
+    now = lean.vet(b["source"], b["theorem"], a.project, budget, a.timeout,
                    version=b["environment"]["lean"], dependencies_only=True, memory=memory_limit(a))
     if now["fingerprint"] != b["fingerprint"]:
         raise lean.LeanError("the locked source no longer matches its fingerprint, so the file was edited")
+    # This is what reviewers were shown.
+    forged = [f"the {name} in the file is not what Lean reports" for name in ("statement", "statement_raw", "definitions")
+              if name in b and b[name] != now[name]]
+    if "examples" in b and [(e["name"], e["statement"]) for e in b["examples"]] != [(e["name"], e["statement"]) for e in now["examples"]]:
+        forged.append("the examples in the file are not the ones that Lean reports")
+    if strict:
+        return forged + content_problems({**b, "vet": {**b["vet"], "findings": now["findings"]}})
     # Code that nobody has accepted can also forge what this second look says.
-    return [f"{f['code']}: {f['message']}" for f in now["findings"]
-            if is_hard_blocker(f) or (f["code"] == "runs-code" and "runs-code" not in b["accepted"])]
+    return forged + [f"{f['code']}: {f['message']}" for f in now["findings"]
+                     if is_hard_blocker(f) or (f["code"] == "runs-code" and "runs-code" not in b["accepted"])]
 
 
 def judge(a, b: dict, solution: str) -> dict:
@@ -504,7 +518,7 @@ def cmd_site(a) -> int:
                 try:
                     if item.bounty["environment"]["packages"] and not a.project:
                         raise lean.LeanError("this bounty has dependencies: pass --project with a built copy of them")
-                    wrong += [f"{item.name}: {w}" for w in vet_again(a, item.bounty)]
+                    wrong += [f"{item.name}: {w}" for w in vet_again(a, item.bounty, strict=True)]
                 except lean.LeanError as e:
                     wrong.append(f"{item.name}: {e}")
     for w in wrong:
@@ -558,7 +572,7 @@ def build_parser() -> argparse.ArgumentParser:
         q = sub.add_parser(name, help=text)
         q.add_argument("file")
         q.add_argument("theorem", nargs="?")
-        q.add_argument("--budget", type=positive, default=20000, help="heartbeats (thousands) per tactic")
+        q.add_argument("--budget", type=positive, default=lean.BUDGET, help="heartbeats (thousands) per tactic")
         lean_options(q)
         q.set_defaults(fn=fn)
         if name == "vet":
@@ -588,7 +602,7 @@ def build_parser() -> argparse.ArgumentParser:
     q = sub.add_parser("batch", help="vet every theorem in many files or folders whose proof is `sorry`")
     q.add_argument("--proved", action="store_true", help="also vet the theorems that are proved")
     q.add_argument("paths", nargs="+", metavar="path")
-    q.add_argument("--budget", type=positive, default=20000, help="heartbeats (thousands) per tactic")
+    q.add_argument("--budget", type=positive, default=lean.BUDGET, help="heartbeats (thousands) per tactic")
     lean_options(q)
     q.add_argument("--jobs", type=positive, help="files to vet at the same time")
     q.add_argument("--fail-on", choices=["blocker", "warning", "never"], default="blocker", help="what makes the exit code 1")

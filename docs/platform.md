@@ -62,7 +62,7 @@ For bounties that import Mathlib, build a project with the right version in an e
 
 ## A bounty's life
 
-1. **Somebody proposes it.** They run `bountygate lock` and open a pull request with the file. The workflow vets it again, because the findings in the file are only what the file says. It refuses a statement that is already open under another name.
+1. **Somebody proposes it.** They run `bountygate lock` and open a pull request with the file. The workflow vets it again, because the file could claim anything about itself, and compares. It refuses a statement that is already open or solved under another name.
 2. **People review it.** Each review is another pull request with a signed review. Until there are enough, the site shows the bounty as "In review".
 3. **Solvers hand in seals.** They send you the seal, for example in an issue. You run `bountygate submit` and commit the log, which publishes their receipt.
 4. **A solver shows the proof.** You run `bountygate reveal` on a machine you trust, with `--verdict` and `--sign`, and commit the log.

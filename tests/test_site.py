@@ -46,8 +46,8 @@ class Site(Case):
         self.path, self.log = self.folder / "b.json", self.folder / "b.log.jsonl"
         (self.dir / "b.json").rename(self.path)
 
-    def add(self, name, statement="cd", reviewed=True, **changes):
-        b = example(fingerprint="sha256:" + statement * 32, id="bg-" + statement * 6, **changes)
+    def add(self, name, mark="cd", reviewed=True, **changes):
+        b = example(fingerprint="sha256:" + mark * 32, id="bg-" + mark * 6, **changes)
         if reviewed:
             review(review(b, "Ada"), "Emil")
         bounty.save(self.folder / name, b)
@@ -108,6 +108,41 @@ class Site(Case):
                         self.assertTrue((self.out / value).exists(), value)
         self.assertIn(HOSTILE.split("\u202e")[0], Tags(self.page(site.Item(self.folder, self.folder / "h.json", None, self.time).page)).text)
 
+    def test_what_the_pages_say(self):
+        def page(name):
+            return Tags(self.page(site.Item(self.folder, self.folder / name, None, self.time).page)).text
+
+        self.add("open.json", title="Open one", deadline="2030-02-01T12:30:00Z", payment="https://pay.example/1",
+                 examples=[{"name": "x", "statement": "Good 1", "status": "holds"}, {"name": "y", "statement": "Good 2", "status": "unknown"}])
+        self.add("review.json", "ef", title="New one", reviewed=False, reward={"amount": 5, "currency": "EUR"})
+        b = bounty.load(self.folder / "review.json")
+        review(b, "Ada")
+        b["reviews"][0].update(verdict="reject", terms="sha256:" + "0" * 64)
+        bounty.save(self.folder / "review.json", b)
+        self.path.unlink()
+        self.build()
+        front, text, other = Tags(self.page()).text, page("open.json"), page("review.json")
+        self.assertIn("1 bounty open", front)
+        self.assertIn("until 2030-02-01", front)
+        self.assertLess(front.index("Open one"), front.index("New one"))
+        self.assertIn("until 2030-02-01 12:30 UTC", text)
+        self.assertIn("Take part", text)
+        self.assertNotIn("Not open yet", text)
+        self.assertIn("handled at pay.example, not here", text)
+        self.assertNotIn("Good 1 (", text)
+        self.assertIn("Good 2 (unknown)", text)
+        self.assertIn(": approved", text)
+        self.assertNotIn("other terms", text)
+        self.assertNotIn("signed)", text)
+        self.assertIn("Not open yet", other)
+        self.assertNotIn("Take part", other)
+        self.assertNotIn("Payment", other)
+        self.assertIn("REJECTED, for other terms", other)
+        (self.dir / "signers").write_text("")
+        self.build("--signers", self.dir / "signers")
+        self.assertIn("(not signed)", page("open.json"))
+        self.assertIn("0 bounties open", Tags(self.page()).text)  # because nobody signed
+
     def test_the_downloaded_bounty_has_the_same_terms(self):
         self.build()
         entry = json.loads(self.page("bounties.json"))["bounties"][0]
@@ -132,8 +167,18 @@ class Site(Case):
         self.publish(title="First", deadline="2030-01-01T00:00:00Z")
         self.later(days=1)
         self.build()  # the first one is over
+        shutil.copy(self.path, self.folder / "again.json")
+        self.assertIn("the same bounty more than once", self.build(status=1))
+        (self.folder / "again.json").unlink()
         page = [b["page"] for b in json.loads(self.page("bounties.json"))["bounties"] if b["title"] == "Copy"][0]
         self.assertIn("exactly the same statement: First (closed)", Tags(self.page(page)).text)
+
+    def test_a_solved_statement_is_not_offered_again(self):
+        self.seal("Ada")
+        self.reveal("Ada")
+        self.build()
+        self.add("copy.json", "ab", title="Copy")
+        self.assertIn("the same statement in copy.json and b.json (solved already)", self.build(status=1))
 
     def test_what_is_wrong(self):
         self.seal("Ada")
@@ -182,6 +227,10 @@ class Site(Case):
         with mock.patch.object(lean, "vet", return_value=good) as vet:
             self.build("--vet", "--before", before)
             self.assertEqual(vet.call_count, 1)
+        bounty.save(self.folder / "new.json", {**b, "vet": {**b["vet"], "budget": 1}})
+        with mock.patch.object(lean, "vet", return_value=good) as vet:
+            self.build("--vet", "--before", before)
+            self.assertEqual(vet.call_args.args[3], lean.BUDGET)
         for answer, why in ((report(("vacuous", "blocker"), fingerprint=b["fingerprint"]), "new.json: vacuous"),
                             (report(("runs-code", "warning"), fingerprint=b["fingerprint"]), "new.json: runs-code"),
                             (report(), "no longer matches its fingerprint")):
@@ -189,6 +238,29 @@ class Site(Case):
                 self.assertIn(why, self.build("--vet", "--before", before, status=1))
         self.add("new.json", environment={"lean": "4.37.1", "packages": [{"name": "mathlib", "rev": "x"}]})
         self.assertIn("pass --project", self.build("--vet", "--before", before, status=1))
+
+    def test_a_file_that_misreports_its_vetting(self):
+        before = self.dir / "before"
+        before.mkdir()
+        self.path.unlink()
+        shown = [{"name": "t.example", "statement": "Good 1", "status": "holds"}]
+        good = report(examples=shown)
+        honest = {k: good[k] for k in ("statement", "statement_raw", "definitions", "examples")}
+        for changes, findings, why in (
+                ({}, [], None),
+                ({"examples": []}, [], "the examples in the file"),
+                ({"examples": [{**shown[0], "statement": "Good 2"}]}, [], "the examples in the file"),
+                ({"statement": "∀ f, f 0 = 0"}, [], "the statement in the file is not what Lean reports"),
+                ({"statement_raw": "other"}, [], "the statement_raw in the file"),
+                ({"definitions": []}, [], "the definitions in the file"),
+                ({}, [("nat-subtraction", "warning")], "nat-subtraction has no answer"),
+                ({"accepted": {"nat-subtraction": "it stays positive"}}, [("nat-subtraction", "warning")], None)):
+            self.add("new.json", "ab", **{**honest, **changes})
+            with self.subTest(changes=changes, findings=findings), \
+                    mock.patch.object(lean, "vet", return_value={**report(*findings), "examples": shown}):
+                text = self.build("--vet", "--before", before, status=1 if why else 0)
+                if why:
+                    self.assertIn("new.json: " + why, text)
 
     def test_an_empty_folder(self):
         self.path.unlink()

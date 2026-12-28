@@ -52,6 +52,8 @@ def validate(value, schema: dict, where: str):
             bad("is empty")
     if isinstance(value, (int, float)) and value < schema.get("minimum", value):
         bad(f"should be at least {schema['minimum']}")
+    if isinstance(value, (int, float)) and value > schema.get("maximum", value):
+        bad(f"should be at most {schema['maximum']}")
     if isinstance(value, list):
         for i, item in enumerate(value):
             validate(item, schema.get("items", {}), f"{where}[{i}]")

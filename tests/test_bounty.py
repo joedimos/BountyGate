@@ -463,6 +463,7 @@ class Commands(unittest.TestCase):
             ("edited", ready, report(fingerprint="sha256:" + "0" * 64), "no longer matches its fingerprint"),
             ("false", ready, report(("false", "blocker")), "does not pass vetting"),
             ("runs code", ready, report(("runs-code", "warning")), "does not pass vetting"),
+            ("forged", review(review(example(statement="1 = 1"), "Ada"), "Emil"), report(), "not what Lean reports"),
             ("dependencies", review(review(example(environment={"lean": "4.37.1", "packages": [package]}), "Ada"), "Emil"),
              report(), "pass --project"),
         ):

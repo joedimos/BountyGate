@@ -190,7 +190,7 @@ Then pass `--signers FILE` to `status` and `check`, and approvals without a vali
 
 ## How proofs are judged
 
-`check` first vets the locked statement again, with the version of Lean it was locked with, and refuses to go on if the statement no longer passes. It does not trust the findings in the file.
+`check` first vets the locked statement again, with the version of Lean it was locked with, and refuses to go on if the statement no longer passes, or if the file shows reviewers something other than what Lean reports. It does not trust the findings in the file.
 
 It does not implement its own judge. It rebuilds the locked statement and hands both files to `lake comparator`, the judge that ships with Lean. That confirms the submission proves the same statement, uses only allowed axioms and passes the kernel, inside a sandbox. Tell solvers to copy the line with the theorem as it is: they may rename its bound variables, but the judge refuses a proof that renames a universe variable, even a correct one. `--paranoid` adds the independent kernels bundled with Lean.
 
@@ -239,7 +239,7 @@ A folder of bounty files is enough to run a public list of them. `site` checks t
 bountygate site bounties/ -o public/ --title "Lean bounties"
 ```
 
-It refuses files that were edited after locking, logs that do not add up, and two open bounties for the same statement. [`docs/platform.md`](docs/platform.md) shows how to run this from a Git repository, where people propose bounties in pull requests and GitHub checks and publishes them. It also says what such a site leaves to you, above all the money.
+It refuses files that were edited after locking, logs that do not add up, two open bounties for the same statement, and an open bounty for a statement that is solved already. [`docs/platform.md`](docs/platform.md) shows how to run this from a Git repository, where people propose bounties in pull requests and GitHub checks and publishes them. It also says what such a site leaves to you, above all the money.
 
 ## Limits
 

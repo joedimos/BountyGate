@@ -19,6 +19,7 @@ from . import limits
 
 HERE = Path(__file__).resolve().parent
 ENGINE = HERE / "BountyGate.lean"
+BUDGET = 20000  # heartbeats (in thousands) for each tactic
 CHALLENGE = "BountyChallenge"
 STANDARD_AXIOMS = ["propext", "Quot.sound", "Classical.choice"]
 # The first version whose `lake comparator` can print the JSON report that `compare` reads.
@@ -223,7 +224,7 @@ def runs_code(active) -> dict:
     }
 
 
-def vet(source: str, theorem: str | None = None, project=None, budget=20000, timeout=3600,
+def vet(source: str, theorem: str | None = None, project=None, budget=BUDGET, timeout=3600,
         version=None, dependencies_only=False, memory=None) -> dict:
     """Run the engine on one theorem of a file and return its report, with a fingerprint added.
 
@@ -235,7 +236,7 @@ def vet(source: str, theorem: str | None = None, project=None, budget=20000, tim
                     timeout, dependencies_only, memory)[0]
 
 
-def vet_all(source: str, toolchain: Toolchain, budget=20000, timeout=3600, memory=None, proved=False) -> list[dict]:
+def vet_all(source: str, toolchain: Toolchain, budget=BUDGET, timeout=3600, memory=None, proved=False) -> list[dict]:
     """Vet every theorem in a file whose proof is `sorry`, and with `proved` the others too.
 
     A theorem that could not be vetted gets {"theorem": ..., "error": ...} instead of a report."""
