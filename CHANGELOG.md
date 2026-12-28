@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.4.0
+
+This release came out of testing every part of the tool against a large set of statements, damaged files and submissions. Bounties and reviews from 0.3.1 stay valid, and fingerprints are unchanged. `check` may now refuse an older bounty, if `vet` has since learned that its statement is false.
+
+### Vetting
+
+To measure this, 34 statements were written after the engine was finished and tried once on both versions. Of the 24 broken ones, `vet` now gives the right findings for 21, up from 6. Of the 10 good ones, it now handles 9 without a false alarm, up from 5. It still misses some false claims about swapped quantifiers and about trees. About 170 statements are in `tests/corpus` now, where CI checks them.
+
+- The search for counterexamples and for examples that satisfy the hypotheses knows many more kinds of values: functions, relations, propositions, lists, pairs, rational numbers, sets, permutations, types, and values built with the constructors of the file's own types. It starts with a few values for every variable and widens from there, so it no longer gets stuck on the first ones.
+- It also uses hypotheses that cannot simply be computed, by proving them with a few quick tactics.
+- `vacuous` finds hypotheses about types without elements, and contradictions between small cases of a hypothesis about all numbers.
+- New warning `wrapping-arithmetic` for `Fin`, `BitVec`, `UInt8` and the like.
+- `division-by-zero` covers `x % 0`, `nat-subtraction` covers `Nat.pred` and `Nat.sub`, and `junk-value` covers `xs[i]!`, `Int.toNat`, real powers and about twenty more library functions.
+- No more warnings about cases that the hypotheses rule out, about `/` and `⁻¹` in a group, or about `∃ x, P → Q x` where P does not mention x.
+
+### Bounty files
+
+- Reviews made at the same moment are all kept. In a test with 20 at once, 7 were lost, and a lost review can be a rejection.
+- One name typed two ways, with an invisible character or a differently encoded accent, no longer counts as two people.
+- With `--signers`, at least one signed approval is always needed. Before, a file edited to need 0 reviews passed.
+- A file in which a key appears twice is refused, because programs disagree on which one counts.
+- Files that are too deep or contain huge numbers or broken Unicode get a clear error instead of a crash report.
+- Problem and solution files that start with a byte order mark, as some Windows editors write them, are read normally.
+
 ## 0.3.1
 
 This release came out of attacking the tool with hostile problems and submissions. None of them got a wrong proof accepted. Bounties and reviews from 0.3.0 stay valid.

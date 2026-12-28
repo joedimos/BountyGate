@@ -82,6 +82,31 @@ class Reviews(unittest.TestCase):
             del r["terms"]
         self.assertEqual(len(bounty.problems(self.approved)), 1)
 
+    def test_one_name_typed_two_ways_is_one_person(self):
+        for a, b in (("Ada", " ada "), ("Zo\u00eb", "Zoe\u0308"), ("Ada", "Ada\u200b"), ("Ada", "\uff21da")):
+            with self.subTest(b):
+                self.assertIn("needs 1 more", bounty.problems(review(review(example(), a), b))[0])
+
+    def test_findings_need_answers(self):
+        def found(code, severity, accepted=()):
+            f = {"code": code, "severity": severity, "message": "m", "detail": ""}
+            b = example(reviews_required=0, accepted=dict.fromkeys(accepted, "why"))
+            b["vet"]["findings"] = [f, f]
+            return bounty.problems(b)
+        for code in ("vacuous", "false", "axiom-in-statement", "bad-witness"):
+            self.assertEqual(found(code, "blocker"), [f"{code}: m"] * 2)
+            self.assertEqual(found(code, "blocker", [code]), [f"{code}: m"] * 2)  # nobody can wave these through
+        for code in ("trivial", "known"):
+            self.assertEqual(found(code, "blocker"), [f"{code}: m"] * 2)
+            self.assertEqual(found(code, "blocker", [code]), [])
+        self.assertEqual(found("no-witness", "warning"), ["no-witness has no answer"])
+        self.assertEqual(found("no-witness", "warning", ["no-witness"]), [])
+        self.assertEqual(found("undocumented-definition", "info"), [])
+
+    def test_counts_what_it_leaves_out(self):
+        old = {**example(), "reviews": [{**r, "terms": "sha256:" + "0" * 64} for r in self.approved["reviews"]]}
+        self.assertEqual(bounty.problems(old), ["needs 2 more approving reviews (not counting 2 reviews of different terms)"])
+
     def test_one_person_is_one_review(self):
         b = review(review(example(), "Ada  Lovelace"), " ada lovelace")
         self.assertIn("needs 1 more", bounty.problems(b)[0])
@@ -124,6 +149,14 @@ class Signatures(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertIn("needs 1 more approving review (not counting 3 reviews without a valid signature)", text)
         self.assertEqual(run("status", self.path)[0], 0)  # without --signers, names are taken at face value
+
+    def test_no_required_reviews_still_needs_a_signature(self):
+        """Or an edit that sets `reviews_required` to 0 would get past `--signers`."""
+        bounty.save(self.path, example(reviews_required=0))
+        self.assertEqual(run("status", self.path)[0], 0)
+        self.assertIn("needs 1 more approving review", self.status()[1])
+        self.review("ada@example.com", "ada")
+        self.assertEqual(self.status()[0], 0)
 
     def test_a_signature_covers_the_review_and_the_terms(self):
         self.review("ada@example.com", "ada")
@@ -236,6 +269,48 @@ class Files(unittest.TestCase):
                     self.assertEqual(status, 2)
                     self.assertNotIn("Traceback", output)
 
+    def test_files_that_break_parsers(self):
+        good = json.dumps(example())
+        for name, text in {
+            "deep": "[" * 100_000, "long number": '{"schema": ' + "9" * 10_000 + "}", "infinity": good.replace('"reward": null', '"reward": 1e999'),
+            "broken Unicode": good.replace('"title": ""', '"title": "\\ud800"'),
+            "same key twice": good.replace('"theorem": "t"', '"theorem": "u", "theorem": "t"'),
+        }.items():
+            with self.subTest(name):
+                self.assertNotEqual(text, good)
+                self.path.write_text(text)
+                status, output = run("status", self.path)
+                self.assertEqual(status, 2)
+                self.assertIn("not a valid bounty file", output)
+
+    def test_reviews_at_the_same_moment(self):
+        bounty.save(self.path, example())
+        people = [f"Reviewer {i}" for i in range(12)]
+        env = {**os.environ, "PYTHONPATH": str(Path(cli.__file__).parents[1])}
+        running = [subprocess.Popen(
+            [sys.executable, "-m", "bountygate", "review", self.path, "--by", who, "--reject", "--reads-as", "this is not what we meant"],
+            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for who in people]
+        for p in running:
+            p.wait()
+        self.assertEqual({r["by"] for r in bounty.load(self.path)["reviews"]}, set(people))
+
+    def test_reviewing_a_bounty_that_changes(self):
+        bounty.save(self.path, example())
+        def edit_and_sign(text, key):
+            bounty.save(self.path, example(theorem="u"))
+            return "signature"
+        with mock.patch.object(cli.signing, "sign", side_effect=edit_and_sign):
+            status, text = run("review", self.path, "--by", "Ada", "--approve", "--reads-as", "f is the same at both", "--sign", "k")
+        self.assertEqual(status, 2)
+        self.assertIn("changed while you were reviewing", text)
+        self.assertEqual(bounty.load(self.path)["reviews"], [])
+
+    def test_reviews_say_something(self):
+        bounty.save(self.path, example())
+        for who, text in ((" \u200b", "f is the same at both"), ("Ada", "looks fine to me")):
+            self.assertEqual(run("review", self.path, "--by", who, "--approve", "--reads-as", text)[0], 2)
+        self.assertEqual(bounty.load(self.path)["reviews"], [])
+
     def test_published_terms(self):
         b = review(review(example(), "Ada"), "Emil")
         bounty.save(self.path, b)
@@ -266,6 +341,125 @@ class Files(unittest.TestCase):
             with self.subTest(flags), self.assertRaises(SystemExit) as e:
                 run("lock", self.path, *flags)
             self.assertEqual(e.exception.code, 2)
+
+
+def report(*findings, **changes):
+    return {"theorem": "t", "statement": "∀ f, f 0 = f 1", "statement_raw": "raw", "definitions": [{"name": "Good", "kind": "def", "type": "Prop", "doc": ""}],
+            "fingerprint": FINGERPRINT, "environment": {"lean": "4.37.1", "packages": []}, "sandboxed": True,
+            "hypotheses": {"status": "satisfiable", "detail": "at f := id"},
+            "findings": [{"code": c, "severity": s, "message": f"about {c}", "detail": ""} for c, s in findings], **changes}
+
+
+class Commands(unittest.TestCase):
+    """What the commands say and which code they exit with, with Lean itself replaced."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.dir = Path(folder.name)
+        self.file, self.path = self.dir / "t.lean", self.dir / "b.json"
+        self.file.write_text(SOURCE)
+
+    def vetting(self, *findings, **changes):
+        return mock.patch.object(lean, "vet", return_value=report(*findings, **changes))
+
+    def judging(self, accepted, **changes):
+        reasons = [] if accepted else [{"step": "s", "message": "it is wrong", "detail": "\n".join(map(str, range(20)))}]
+        return mock.patch.object(lean, "compare", return_value={
+            "accepted": accepted, "sandboxed": True, "kernels": ["Lean default"], "reasons": reasons, **changes})
+
+    def test_vet(self):
+        for findings, status, verdict in (
+            ((), 0, "CLEAN"), ((("no-witness", "warning"), ("no-witness", "warning")), 0, "NEEDS ANSWERS: 1 warning"),
+            ((("undocumented-definition", "info"), ("false", "blocker")), 1, "BLOCKED: 1 problem"),
+        ):
+            with self.subTest(verdict), self.vetting(*findings):
+                got, text = run("vet", self.file)
+                self.assertEqual(got, status)
+                self.assertIn(verdict, text)
+                self.assertIn("the hypotheses can hold: at f := id", text)
+                self.assertNotIn("raw form", text)
+        self.assertLess(text.index("false:"), text.index("undocumented-definition:"))  # the worst comes first
+        with self.vetting(("custom-notation", "warning"), sandboxed=False):
+            text = run("vet", self.file)[1]
+            self.assertIn("raw form: raw", text)
+            self.assertIn("ran without a sandbox", text)
+            self.assertEqual(json.loads(run("vet", self.file, "--json")[1].partition("\n")[2])["theorem"], "t")
+
+    def test_lock(self):
+        args = ["lock", self.file, "-o", self.path, "--reward", "50", "--title", "A title"]
+        with self.vetting(("no-witness", "warning")):
+            status, text = run(*args)
+            self.assertEqual((status, self.path.exists()), (1, False))
+            self.assertIn("no-witness has no answer", text)
+            for accept in ("no-witness", "no-witness= ", "typo=because"):
+                self.assertEqual(run(*args, "--accept", accept)[0], 2)
+            self.assertEqual(run(*args, "--accept", "no-witness=it is fine", "--axiom", "propext", "--axiom", "Extra")[0], 0)
+            b = bounty.load(self.path)
+            self.assertEqual((b["reward"], b["title"], b["reviews_required"]), ({"amount": 50, "currency": "USD"}, "A title", 2))
+            self.assertEqual((b["accepted"], b["permitted_axioms"]), ({"no-witness": "it is fine"}, ["propext", "Extra"]))
+            self.assertRegex(b["id"], "^bg-[0-9a-f]{12}$")
+            self.assertIn("non-standard axioms: Extra", run("status", self.path)[1])
+        with self.vetting():
+            self.assertEqual(run(*args)[0], 2)  # there is a bounty already
+            self.assertEqual(run(*args, "--force")[0], 0)
+            self.assertEqual(bounty.load(self.path)["permitted_axioms"], lean.STANDARD_AXIOMS)
+
+    def test_byte_order_mark(self):
+        self.file.write_bytes(b"\xef\xbb\xbf" + SOURCE.encode())
+        with self.vetting() as vet:
+            run("vet", self.file)
+        self.assertEqual(vet.call_args.args[0], SOURCE)
+
+    def test_two_locks_at_the_same_moment(self):
+        def vet_slowly(*args, **options):
+            self.path.write_text("somebody else's bounty")
+            return report()
+        with mock.patch.object(lean, "vet", side_effect=vet_slowly):
+            self.assertEqual(run("lock", self.file, "-o", self.path)[0], 2)
+        self.assertEqual(self.path.read_text(), "somebody else's bounty")
+
+    def test_check(self):
+        ready = review(review(example(), "Ada"), "Emil")
+        bounty.save(self.path, ready)
+        check = ["check", self.path, self.file]
+        with self.vetting(), self.judging(True) as judge:
+            status, text = run(*check)
+            self.assertEqual(status, 0)
+            self.assertTrue(text.startswith("ACCEPTED"))
+            self.assertEqual(json.loads(run(*check, "--json")[1])["terms"], bounty.terms(ready))
+            self.assertEqual(judge.call_count, 2)
+        with self.vetting(), self.judging(False, sandboxed=False):
+            status, text = run(*check)
+            self.assertEqual(status, 1)
+            self.assertTrue(text.startswith("REJECTED"))
+            self.assertIn("it is wrong", text)
+            self.assertIn("ran without a sandbox", text)
+
+    def test_check_does_not_judge_a_bad_bounty(self):
+        ready = review(review(example(), "Ada"), "Emil")
+        package = {"name": "p", "type": "git", "url": "u", "rev": "r"}
+        for name, b, now, words in (
+            ("not reviewed", example(), report(), "not ready"),
+            ("edited", ready, report(fingerprint="sha256:" + "0" * 64), "no longer matches its fingerprint"),
+            ("false", ready, report(("false", "blocker")), "does not pass vetting"),
+            ("runs code", ready, report(("runs-code", "warning")), "does not pass vetting"),
+            ("dependencies", review(review(example(environment={"lean": "4.37.1", "packages": [package]}), "Ada"), "Emil"),
+             report(), "pass --project"),
+        ):
+            with self.subTest(name), mock.patch.object(lean, "vet", return_value=now), self.judging(True) as judge:
+                bounty.save(self.path, b)
+                status, text = run("check", self.path, self.file)
+                self.assertEqual(status, 2)
+                self.assertIn(words, text)
+                self.assertFalse(judge.called)
+        # Findings that do not make a payout wrong do not stop it either.
+        with self.vetting(("no-witness", "warning"), ("trivial", "blocker")), self.judging(True):
+            bounty.save(self.path, ready)
+            self.assertEqual(run("check", self.path, self.file)[0], 0)
+        with self.vetting(("false", "blocker")), self.judging(True):
+            bounty.save(self.path, example())
+            self.assertEqual(run("check", self.path, self.file, "--even-if-not-ready")[0], 0)
 
 
 class Judge(unittest.TestCase):

@@ -9,11 +9,13 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -42,11 +44,52 @@ def codes(report, severity=None):
     return {f["code"] for f in report["findings"] if severity in (None, f["severity"])}
 
 
+def worrying(report):
+    return codes(report, "blocker") | codes(report, "warning")
+
+
 def run(*args):
     out = io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
         status = cli.main([str(a) for a in args])
     return status, out.getvalue()
+
+
+def corpus(name):
+    """The cases in a file of tests/corpus, as (name, source, codes that must appear, codes that may)."""
+    head, *cases = re.split(r"^--! ", (HERE / "corpus" / f"{name}.lean").read_text(), flags=re.M)
+    imports = "".join(re.findall(r"^import .*\n", head, flags=re.M))
+    for case in cases:
+        title, _, source = case.partition("\n")
+        label, must, may = title.split("|")
+        yield label.strip(), imports + source, set(must.split()), set(may.split())
+
+
+class Corpus(unittest.TestCase):
+    """How well vetting tells good statements from bad ones. A change to the engine should not make this worse."""
+
+    def judge(self, name, project=None):
+        def one(case):
+            try:
+                return worrying(vet(source=case[1], project=project))
+            except lean.LeanError as e:
+                return {"ERROR", str(e)} if "ERROR" not in case[2] else {"ERROR"}
+        lean.Toolchain(project).engine()
+        cases = list(corpus(name))
+        with ThreadPoolExecutor(min(4, os.cpu_count() or 1)) as pool:
+            for (label, source, must, may), found in zip(cases, pool.map(one, cases)):
+                with self.subTest(label):
+                    self.assertEqual((must - found, found - must - may), (set(), set()), "(missed, unexpected)")
+
+    def test_broken_statements(self):
+        self.judge("broken")
+
+    def test_statements_that_are_fine(self):
+        self.judge("honest")
+
+    @unittest.skipUnless(MATHLIB, "set BOUNTYGATE_MATHLIB to a project with Mathlib")
+    def test_mathlib(self):
+        self.judge("mathlib", MATHLIB)
 
 
 class Vet(unittest.TestCase):
@@ -382,7 +425,8 @@ class Workflow(unittest.TestCase):
         (project / "Mine.lean").write_text("def Mine.zero : Nat := 0\n")
         subprocess.run(["lake", "build", "Mine"], cwd=project, check=True, stdout=subprocess.DEVNULL)
         problem = self.dir / "problem.lean"
-        problem.write_text("import Mine\ntheorem t (f : Nat → Nat) : f Mine.zero = f 1 := by sorry\n")
+        problem.write_text("import Mine\ntheorem t (f g : Nat → Nat) (h : ∀ n, f n ≤ g n) (l : List Nat) :\n"
+                           "    (l.map f).sum + Mine.zero ≤ (l.map g).sum := by sorry\n")
         self.assertEqual(run("vet", problem, "--project", project)[0], 0)
         status, text = run("lock", problem, "-o", self.bounty, "--project", project)
         self.assertEqual(status, 2)
@@ -474,6 +518,23 @@ class Workflow(unittest.TestCase):
 
 @unittest.skipUnless(MATHLIB, "set BOUNTYGATE_MATHLIB to a built project that depends on Mathlib")
 class Mathlib(unittest.TestCase):
+    def test_names_in_warnings_exist(self):
+        """Mathlib renames things, and a warning about a name that is gone would never appear."""
+        modules = re.search(r"MODULES: >-\n((?: +Mathlib.*\n)+)", (HERE.parent / ".github/workflows/tests.yml").read_text())[1].split()
+        tc = lean.Toolchain(MATHLIB)
+        source = "".join(f"import {m}\n" for m in ["BountyGate", *modules]) + (
+            "run_meta do\n  let env ← Lean.getEnv\n"
+            "  for n in BountyGate.totalised.map (·.1) ++ BountyGate.truncated ++ BountyGate.wrapping do\n"
+            "    unless env.contains n do Lean.logError m!\"missing: {n}\"\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / "names.lean"
+            file.write_text(source)
+            env = {**os.environ, "LEAN_PATH": ":".join([str(tc.engine()), *tc.path])}
+            out = subprocess.run([tc.lean, file], env=env, capture_output=True, text=True).stdout
+        if re.search("object file .* does not exist", out) and not os.environ.get("BOUNTYGATE_REQUIRE_JUDGE"):
+            self.skipTest("this needs more of Mathlib than is built here")
+        self.assertNotIn("error", out)
+
     def test_vet(self):
         self.assertIn("vacuous", codes(vet("mathlib_vacuous", project=MATHLIB), "blocker"))
         self.assertIn("division-by-zero", codes(vet("mathlib_div", project=MATHLIB), "warning"))

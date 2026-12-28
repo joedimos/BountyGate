@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
 import re
 import shutil
+import unicodedata
 from pathlib import Path
 
 from . import lean, signing
@@ -57,14 +59,38 @@ def validate(value, schema: dict, where: str):
             validate(item, rule, f"{where}.{key}")
 
 
-def _no_nan(text):
-    raise lean.LeanError(f"not a valid bounty file: {text} is not a JSON number")
+def _no_repeats(pairs) -> dict:
+    """Programs disagree about which of two equal keys counts, so they could read different bounties."""
+    if len(dict(pairs)) != len(pairs):
+        raise ValueError("a key appears twice in the same object")
+    return dict(pairs)
 
 
 def load(path) -> dict:
-    data = json.loads(Path(path).read_text(encoding="utf-8"), parse_constant=_no_nan)
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=_no_repeats)
+        canonical_json(data).encode()  # fails for what cannot be hashed: NaN, infinity and broken Unicode
+    except (ValueError, RecursionError) as e:
+        raise lean.LeanError(f"not a valid bounty file: {e}") from None
     validate(data, json.loads(SCHEMA_FILE.read_text(encoding="utf-8")), "the file")
     return data
+
+
+@contextlib.contextmanager
+def alone(path):
+    """Keep other `bountygate` processes from changing the file between reading and saving it.
+
+    Without this, two people who review at the same moment can lose one of the reviews, perhaps a rejection.
+    The lock is on the folder, because saving replaces the file."""
+    folder = os.open(Path(path).resolve().parent, os.O_RDONLY)
+    try:
+        # Some network file systems have no locks. Saving is still done in one step there.
+        with contextlib.suppress(ImportError, OSError):
+            import fcntl
+            fcntl.flock(folder, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(folder)
 
 
 def save(path, data: dict):
@@ -96,6 +122,12 @@ def terms(bounty: dict) -> str:
 def signed_text(review: dict) -> str:
     """What a reviewer signs: the whole review, which includes the terms."""
     return canonical_json({k: v for k, v in review.items() if k != "signature"})
+
+
+def person(name: str) -> str:
+    """The same for every way of typing one name: spacing, capitals, accents and invisible characters."""
+    shown = "".join(c for c in unicodedata.normalize("NFKC", name) if unicodedata.category(c) != "Cf")
+    return " ".join(shown.split()).casefold()
 
 
 def is_signed(review: dict, signers) -> bool:
@@ -145,12 +177,14 @@ def problems(bounty: dict, signers=None) -> list[str]:
         elif not rejects and signers and not is_signed(r, signers):
             unsigned += 1
         else:
-            latest[" ".join(r["by"].split()).casefold()] = r
+            latest[person(r["by"])] = r
     rejected = [r["by"] for r in latest.values() if r["verdict"] == "reject"]
     approved = [r for r in latest.values() if r["verdict"] == "approve"]
     if rejected:
         out.append("rejected by " + ", ".join(rejected))
-    missing = bounty["reviews_required"] - len(approved)
+    # With signers, one of them has to stand behind these terms, or an edit to `reviews_required` could remove them all.
+    required = max(bounty["reviews_required"], 1 if signers else 0)
+    missing = required - len(approved)
     if missing > 0:
         line = f"needs {count(missing, 'more approving review')}"
         ignored = [f"{count(n, 'review')} {why}" for n, why in

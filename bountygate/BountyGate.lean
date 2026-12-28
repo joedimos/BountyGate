@@ -172,6 +172,8 @@ def canonical (env : Environment) (chal : Name) (ci : ConstantInfo) : String := 
 def portfolio : Array String := #[
   "assumption", "trivial", "rfl", "decide", "omega", "simp", "simp_all", "grind",
   "norm_num", "norm_num at *", "ring", "linarith", "positivity", "nlinarith", "tauto", "aesop",
+  -- hypotheses about a value of a type that has none
+  "contradiction", "exact Fin.elim0 (by assumption)",
   -- a goal `∃ x, ...` that a throwaway value satisfies
   "(refine ⟨0, ?_⟩; simp; done)", "(refine ⟨0, ?_⟩; grind)", "(refine ⟨1, ?_⟩; grind)"]
 
@@ -211,9 +213,23 @@ partial def splitLocal (chal : Name) (g : MVarId) (fuel : Nat := 4) : MetaM (Lis
           return (← goals.toList.mapM fun s => splitLocal chal s.mvarId (fuel - 1)).flatten
     return [g]
 
+/-- Tactics move parts of a proof into lemmas of their own. Put those back, so that `pf` makes sense in `env`. -/
+partial def inlineNew (env : Environment) (pf : Expr) : MetaM Expr := do
+  let now ← getEnv
+  let old := pf
+  let pf := pf.replace fun
+    | .const n us => if env.contains n then none else
+        match now.find? n with
+        | some (.thmInfo v) => some (v.value.instantiateLevelParams v.levelParams us)
+        | some (.defnInfo v) => some (v.value.instantiateLevelParams v.levelParams us)
+        | _ => none
+    | _ => none
+  if pf == old then return pf else inlineNew env pf
+
 /-- Try to prove the closed proposition `ty`. Returns the tactic that worked and the proof. -/
-def tryProve (chal : Name) (ty : Expr) (budget : Nat) (tactics := portfolio) :
-    MetaM (Option (String × Expr)) := do
+def tryProve (chal : Name) (ty : Expr) (budget : Nat) (tactics := portfolio)
+    (prepare : MVarId → MetaM MVarId := pure) : MetaM (Option (String × Expr)) := do
+  let env ← getEnv
   for tac in tactics do
     let .ok stx := Parser.runParserCategory (← getEnv) `tactic tac | continue
     let saved ← saveState
@@ -223,14 +239,34 @@ def tryProve (chal : Name) (ty : Expr) (budget : Nat) (tactics := portfolio) :
         let (_, g) ← m.mvarId!.intros
         let goals ← splitLocal chal g
         for g in goals do
-          let (rest, _) ← Elab.runTactic g stx
+          let (rest, _) ← Elab.runTactic (← prepare g) stx
           unless rest.isEmpty do throwError "unsolved goals"
-        let pf ← instantiateMVars m
+        let pf ← inlineNew env (← instantiateMVars m)
         if ← certified ty pf then return some (tac, pf) else return none)
       (fun _ => return none)
     saved.restore
     if r.isSome then return r
   return none
+
+/-- What `pf : ∀ n, ...` says about the first few numbers, for up to `depth` variables. -/
+partial def smallCases (pf ty : Expr) (depth : Nat) : MetaM (Array Hypothesis) := do
+  if let .forallE _ d b _ ← whnfR ty then
+    if depth > 0 && d.isConstOf ``Nat then
+      let mut out := #[]
+      for i in [0:6] do
+        out := out ++ (← smallCases (mkApp pf (mkNatLit i)) (b.instantiate1 (mkNatLit i)) (depth - 1))
+      return out
+  return #[{ userName := `case, type := ← Core.betaReduce ty, value := pf }]
+
+/-- `omega` never picks a value for `n` in a hypothesis `∀ n, ...`, so add a few small cases first. -/
+def addSmallCases (g : MVarId) : MetaM MVarId := g.withContext do
+  let mut cases := #[]
+  for d in ← getLCtx do
+    if d.isImplementationDetail || !(← isProp d.type) then continue
+    let new ← smallCases d.toExpr d.type 2
+    if new.size > 1 then cases := cases ++ new
+  if cases.isEmpty then throwError "no hypothesis is about all numbers"
+  return (← g.assertHypotheses cases).2
 
 /-- The library lemma at the head of a proof found by `exact?`. -/
 def headLemma (pf : Expr) : MetaM String := do
@@ -241,16 +277,16 @@ def headLemma (pf : Expr) : MetaM String := do
 
 /-! ### Small-case search -/
 
-def candidates (ty : Expr) : MetaM (Option (Array Expr)) := do
-  let ty ← whnfR ty
-  if ty.isConstOf ``Nat then
-    return some (#[0, 1, 2, 3, 4, 5, 6, 7, 10, 12].map mkRawNatLit |>.map fun n =>
-      mkApp3 (mkConst ``OfNat.ofNat [.zero]) (mkConst ``Nat) n (mkApp (mkConst ``instOfNatNat) n))
-  if ty.isConstOf ``Int then
-    return some ((#[0, 1, -1, 2, -2, 3, -3, 5] : Array Int).map toExpr)
-  if ty.isConstOf ``Bool then
-    return some #[mkConst ``true, mkConst ``false]
-  return none
+/-- Values to try for a variable, simplest first. Each is tried at every type that comes up, and
+skipped where it makes no sense or needs something that the bounty does not import. -/
+def samples : Array String := #[
+  "0", "1", "True", "False", "false", "true", "2", "-1", "[]", "[0]", "none", "some 0", "\"\"", "\"a\"", "\"b\"", "∅", "{0}",
+  "fun _ => 0", "fun _ => 1", "fun x => x", "fun x => x + 1", "fun x => 2 * x", "fun x => -x", "fun x => x * x",
+  "fun _ => False", "fun _ => True", "fun x => x = 0", "fun _ => false", "fun _ => true", "fun x => !x",
+  "fun x => x.ctorIdx", "fun _ _ => False", "fun _ _ => True", "fun x _ => x", "fun _ x => x", "fun x y => x + y", "fun x y => x * y", "fun _ _ => 0", "fun x y => x = y", "fun x y => x ≤ y",
+  "(0, 0)", "(0, 1)", "(1, 0)", "3", "1 / 2", "4", "-2", "5", "[0, 1]", "[1, 0]", "Set.univ", "{1}", "{0, 1}",
+  "()", "default", "Equiv.swap 0 1", "Equiv.swap 1 2", "10", "-3", "100", "Nat", "Rat", "Int", "Bool", "Unit", "ZMod 2",
+  "Equiv.Perm (Fin 3)"]
 
 /-- Decide a closed proposition by kernel evaluation. -/
 def decideProp (p : Expr) : MetaM (Option Bool) := do
@@ -266,33 +302,133 @@ def decideProp (p : Expr) : MetaM (Option Bool) := do
   catch _ => return none
 
 structure Search where
+  /-- How many values each variable may take in this pass, and whether that left any out. -/
+  width : Nat := 0
+  cut : Bool := false
   tries : Nat := 0
+  /-- Evaluating is cheap and tactics are not, so only so many of those. -/
+  tactics : Nat := 40
+  known : Std.HashMap (Expr × Nat) (Array Expr) := {}
   witness : Option (Array (Name × Expr)) := none
   counter : Option (Array (Name × Expr) × Expr) := none
 
+abbrev SearchM := ReaderT (IO.Ref Search) MetaM
+
+/-- Prove a closed proposition with a few quick tactics. -/
+def quickly (chal : Name) (budget : Nat) (p : Expr) : SearchM (Option Expr) := do
+  let ref ← read
+  if (← ref.get).tactics == 0 then return none
+  ref.modify fun s => { s with tactics := s.tactics - 1 }
+  let env ← getEnv
+  let defs := (p.getUsedConstants.filter (isLocal env chal ·)).toList.map toString
+  return (← tryProve chal p (budget / 4) #["exact True.intro", "omega", s!"simp [{", ".intercalate defs}]", "norm_num", "ring",
+    -- two functions differ if they differ at 0 or 1
+    "exact fun h => absurd (congrFun h 0) (by decide)", "exact fun h => absurd (congrFun h 1) (by decide)",
+    "exact fun h => absurd (DFunLike.congr_fun h 0) (by decide)",
+    -- "has no other divisors", the usual way to say that a number is prime
+    s!"(unfold {" ".intercalate defs}; (try and_intros) <;> first | decide | (intro m h; " ++
+      "have b := Nat.lt_succ_of_le (Nat.le_of_dvd (by decide) h); revert h; revert b; revert m; decide))"]).map (·.2)
+
+/-- What `text` means as a value of type `ty`, if anything. -/
+def sample (ty : Expr) (text : String) : MetaM (Option Expr) := do
+  let .ok stx := Parser.runParserCategory (← getEnv) `term text | return none
+  let saved ← saveState
+  try
+    let e ← Term.TermElabM.run' <| Term.withoutErrToSorry do
+      let e ← Term.elabTermEnsuringType stx ty
+      Term.synthesizeSyntheticMVarsNoPostponing
+      instantiateMVars e
+    return if e.hasMVar || e.hasFVar || e.hasSorry then none else some e
+  catch _ => return none
+  finally saved.restore
+
+mutual
+/-- Values of type `ty` to try: the samples that make sense, and what its constructors give for small arguments. -/
+partial def valuesOf (ty : Expr) (depth : Nat := 2) : SearchM (Array Expr) := do
+  if ty.isConstOf ``Nat then
+    return #[0, 1, 2, 3, 4, 5, 6, 7, 10, 12, 41, 100, 1000].map toExpr
+  let ref ← read
+  if let some all := (← ref.get).known[(ty, depth)]? then return all
+  let mut out := #[]
+  for text in samples do
+    if let some e ← sample ty text then
+      unless out.contains e do out := out.push e
+  let t ← whnfR ty
+  if let .const n us := t.getAppFn then
+    if let some (.inductInfo info) := (← getEnv).find? n then
+      let isNumber := (← (observing? do synthInstance (← mkAppM ``OfNat #[ty, mkRawNatLit 0]) : MetaM _)).isSome
+      if depth > 0 && !isNumber && !isClass (← getEnv) n then
+        for c in info.ctors do
+          let e := mkAppN (.const c us) (t.getAppArgs.extract 0 info.numParams)
+          for v in ← applications e (← inferType e) (depth - 1) do
+            if (← isDefEq (← inferType v) ty) && !out.contains v then out := out.push v
+  ref.modify fun s => { s with known := s.known.insert (ty, depth) out }
+  return out
+
+/-- `e : ty` applied to small values, where conditions on them can be computed. -/
+partial def applications (e ty : Expr) (depth : Nat) : SearchM (Array Expr) := do
+  let .forallE _ d b _ ← whnfR ty | return #[e]
+  if ← isProp d then
+    if (← decideProp d) != some true then return #[]
+    let pf ← mkDecideProof d
+    applications (mkApp e pf) (b.instantiate1 pf) depth
+  else
+    let mut out := #[]
+    for v in (← valuesOf d depth).extract 0 4 do
+      out := out ++ (← applications (mkApp e v) (← Core.betaReduce (b.instantiate1 v)) depth)
+    return out.extract 0 16
+end
+
 /-- Walk the binders of `ty`, plugging in small values. `h` proves the instantiated statement
 from the assumption that the whole statement holds, which gives a certificate for a refutation. -/
-partial def search (ty h : Expr) (vals : Array (Name × Expr)) (limit : Nat) : StateRefT Search MetaM Unit := do
-  if (← get).counter.isSome || (← get).tries > limit then return
-  modify fun s => { s with tries := s.tries + 1 }
+partial def search (chal : Name) (budget : Nat) (ty h : Expr) (vals : Array (Name × Expr)) : SearchM Unit := do
+  let ref ← read
+  let now ← ref.get
+  if now.counter.isSome || now.tries > 3000 then return
+  ref.set { now with tries := now.tries + 1 }
   match ty with
-  | .forallE n d b _ =>
-    if ← isProp d then
-      if (← decideProp d) == some true then
-        let pf ← mkDecideProof d
-        search (b.instantiate1 pf) (mkApp h pf) vals limit
+  | .forallE n d b bi =>
+    let next (e : Expr) (vals : Array (Name × Expr)) : SearchM Unit := do
+      search chal budget (← Core.betaReduce (b.instantiate1 e)) (mkApp h e) vals
+    if bi.isInstImplicit then
+      if let some inst ← (observing? (synthInstance d) : MetaM _) then next inst vals
+    else if ← isProp d then
+      match ← decideProp d with
+      | some true => next (← mkDecideProof d) vals
+      | some false => return
+      | none => if let some pf ← quickly chal budget d then next pf vals
     else
-      let some cs ← candidates d | return
-      for c in cs do
-        search (b.instantiate1 c) (mkApp h c) (vals.push (n.eraseMacroScopes, c)) limit
-  | .mdata _ b => search b h vals limit
+      let all ← valuesOf d
+      ref.modify fun s => { s with cut := s.cut || all.size > s.width }
+      for c in all.extract 0 now.width do
+        next c (vals.push (n.eraseMacroScopes, c))
+  | .mdata _ b => search chal budget b h vals
   | _ =>
-    if (← get).witness.isNone then modify fun s => { s with witness := some vals }
-    if (← decideProp ty) == some false then
-      let inst ← synthInstance (mkApp (mkConst ``Decidable) ty)
-      let refute := mkApp3 (mkConst ``of_decide_eq_false) ty inst
-        (mkApp2 (mkConst ``Eq.refl [.succ .zero]) (mkConst ``Bool) (mkConst ``false))
-      modify fun s => { s with counter := some (vals, mkApp refute h) }
+    ref.modify fun s => { s with witness := s.witness <|> some vals }
+    let refutation ← match ← decideProp ty with
+      | some true => pure none
+      | some false => do
+        let inst ← synthInstance (mkApp (mkConst ``Decidable) ty)
+        pure <| some <| mkApp3 (mkConst ``of_decide_eq_false) ty inst
+          (mkApp2 (mkConst ``Eq.refl [.succ .zero]) (mkConst ``Bool) (mkConst ``false))
+      | none => quickly chal budget (mkNot ty)
+    if let some pf := refutation then ref.modify fun s => { s with counter := some (vals, mkApp pf h) }
+
+/-- Search with two values for each variable, then with more. What was found counts even if time runs out. -/
+def searchAll (chal : Name) (budget : Nat) (goal : Expr) : MetaM Search := do
+  let ref ← IO.mkRef {}
+  tryCatchRuntimeEx
+    (limited (2 * budget) <| withLocalDeclD `h goal fun h => do
+      for width in [2, 4, 10, samples.size] do
+        ref.modify fun s => { s with width, cut := false, tries := 0 }
+        (search chal budget goal h #[]).run ref
+        let s ← ref.get
+        if let some (vals, pf) := s.counter then
+          ref.set { s with counter := some (vals, ← mkLambdaFVars #[h] pf) }
+          break
+        unless s.cut do break)
+    (fun _ => ref.modify fun s => { s with counter := s.counter.filter fun (_, pf) => !pf.hasFVar })
+  ref.get
 
 def showVals (vals : Array (Name × Expr)) : MetaM String := do
   if vals.isEmpty then return "no variables to choose"
@@ -304,20 +440,51 @@ def showVals (vals : Array (Name × Expr)) : MetaM String := do
 def totalised : List (Name × String) := [
   (`Real.sqrt, "`Real.sqrt x` is 0 when x is negative"),
   (`Real.log, "`Real.log 0` is 0, and `Real.log x` is log|x| for negative x"),
+  (`Real.logb, "`Real.logb b x` is a quotient of `Real.log`s, which is log|x| for negative x and 0 at 0"),
+  (`Real.arcsin, "`Real.arcsin x` is constant outside [-1, 1]"),
+  (`Real.arccos, "`Real.arccos x` is constant outside [-1, 1]"),
+  (`Real.toNNReal, "`Real.toNNReal x` is 0 when x is negative"),
+  (`ENNReal.toReal, "`ENNReal.toReal ∞` is 0"),
+  (`Complex.log, "`Complex.log 0` is 0, and it jumps at the negative real axis"),
+  (`Complex.arg, "`Complex.arg 0` is 0"),
   (`tsum, "an infinite sum `∑'` is 0 when the series does not converge"),
+  (`tprod, "an infinite product `∏'` is 1 when it does not converge"),
   (`finsum, "`∑ᶠ` is 0 when infinitely many terms are nonzero"),
+  (`finprod, "`∏ᶠ` is 1 when infinitely many factors are not 1"),
   (`deriv, "`deriv f x` is 0 when f is not differentiable at x"),
+  (`derivWithin, "`derivWithin f s x` is 0 when f is not differentiable there"),
+  (`iteratedDeriv, "`iteratedDeriv n f x` is 0 where a derivative does not exist"),
   (`fderiv, "`fderiv` is 0 when f is not differentiable at the point"),
   (`MeasureTheory.integral, "an integral is 0 when the function is not integrable"),
+  (`intervalIntegral, "an integral is 0 when the function is not integrable"),
   (`Nat.card, "`Nat.card` is 0 for infinite types"),
   (`Set.ncard, "`Set.ncard` is 0 for infinite sets"),
   (`Module.finrank, "`Module.finrank` is 0 for infinite-dimensional spaces"),
+  (`orderOf, "`orderOf x` is 0 when x has infinite order"),
+  (`Metric.diam, "`Metric.diam` is 0 for unbounded sets"),
+  (`Polynomial.natDegree, "`natDegree` of the zero polynomial is 0"),
   (`SupSet.sSup, "over the reals, `sSup` of an empty or unbounded set is 0"),
   (`InfSet.sInf, "over the reals, `sInf` of an empty or unbounded set is 0; over ℕ the empty case is 0"),
   (`iSup, "over the reals, `⨆` of an unbounded family is 0"),
   (`iInf, "over the reals, `⨅` of an unbounded family is 0"),
+  (`limUnder, "`limUnder` is an arbitrary value when there is no limit"),
+  (`Nat.floor, "`⌊x⌋₊` is 0 when x is negative"),
+  (`Nat.ceil, "`⌈x⌉₊` is 0 when x is negative"),
+  (`Int.toNat, "`Int.toNat x` is 0 when x is negative"),
   (`Nat.log, "`Nat.log b n` is rounded down, and is 0 when n = 0"),
-  (`Nat.sqrt, "`Nat.sqrt` is rounded down")]
+  (`Nat.log2, "`Nat.log2 n` is rounded down, and is 0 when n = 0"),
+  (`Nat.sqrt, "`Nat.sqrt` is rounded down"),
+  (`GetElem?.getElem!, "`xs[i]!` is a default value when `i` is out of range"),
+  (`List.head!, "`List.head!` of an empty list is a default value"),
+  (`List.getLast!, "`List.getLast!` of an empty list is a default value"),
+  (`Option.get!, "`Option.get!` of `none` is a default value")]
+
+/-- Types whose arithmetic starts again from 0. -/
+def wrapping : List Name :=
+  [``Fin, ``BitVec, ``UInt8, ``UInt16, ``UInt32, ``UInt64, ``USize, ``Int8, ``Int16, ``Int32, ``Int64, ``ISize]
+
+/-- Types without negative numbers, where `2 - 5 = 0`. -/
+def truncated : List Name := [``Nat, `NNRat, `NNReal, `ENNReal, `ENat]
 
 def isPosNumeral (e : Expr) : Bool :=
   match e.nat? with
@@ -326,43 +493,64 @@ def isPosNumeral (e : Expr) : Bool :=
     | some i => i != 0
     | none => false
 
-def readingTraps (e : Expr) : Array (String × String) := Id.run do
-  let mut out : Array (String × String) := #[]
-  let subterms := (e.foldlM (m := StateM (Array Expr)) (fun _ x => modify (·.push x)) ()) |>.run #[] |>.2
-  let all := collectApps e #[] ++ subterms.flatMap (collectApps · #[])
-  for x in all do
-    let fn := x.getAppFn
-    let args := x.getAppArgs
-    let some c := fn.constName? | continue
-    if c == ``HSub.hSub && args.size == 6 && args[0]!.isConstOf ``Nat then
-      out := out.push ("nat-subtraction", "subtraction on ℕ stops at 0, so 2 - 5 = 0")
-    if c == ``HDiv.hDiv && args.size == 6 then
-      let t := args[0]!
-      if t.isConstOf ``Nat || t.isConstOf ``Int then
-        out := out.push ("integer-division", "division on ℕ and ℤ rounds, so 7 / 2 = 3")
-      unless isPosNumeral args[5]! do
-        out := out.push ("division-by-zero", "x / 0 is defined as 0, so check the divisor is assumed nonzero")
-    if c == ``Inv.inv then
-      out := out.push ("division-by-zero", "x / 0 is defined as 0, so check the divisor is assumed nonzero")
+/-- In a group, `a / b` and `b⁻¹` have no exception to warn about. -/
+def hasZero (ty : Expr) : MetaM Bool := do
+  return ((← observing? do synthInstance (← mkAppM ``Zero #[ty])).isSome)
+
+/-- Do the variables and hypotheses in front of this place give `p`? Then there is no exception to warn about. -/
+def assured (chal : Name) (budget : Nat) (p : MetaM Expr) : MetaM Bool := do
+  let some p ← observing? p | return false
+  let before := (← getLCtx).foldl (fun all d => if d.isImplementationDetail then all else all.push d.toExpr) #[]
+  let tactics := #["assumption", "omega", "simp_all", "positivity", "exact NeZero.ne _", "exact Nat.Prime.ne_zero (by assumption)"]
+  let p ← mkForallFVars before p
+  return (← withLCtx {} {} <| tryProve chal p (budget / 8) tactics).isSome
+
+def zeroOf (ty : Expr) : MetaM Expr := mkAppOptM ``OfNat.ofNat #[ty, mkRawNatLit 0, none]
+
+def readingTraps (chal : Name) (budget : Nat) (e : Expr) : MetaM (Array (String × String)) := do
+  let found ← IO.mkRef #[]
+  forEachExpr e fun x => do
+    let push (code msg : String) := found.modify fun all => if all.contains (code, msg) then all else all.push (code, msg)
+    let nonzero (ty d : Expr) := do return isPosNumeral d || (← assured chal budget do mkAppM ``Ne #[d, ← zeroOf ty])
+    let divideByZero := push "division-by-zero" "x / 0 is defined as 0, so check the divisor is assumed nonzero"
+    let (some c, args) := (x.getAppFn.constName?, x.getAppArgs) | return
+    let type := args[0]?.bind (·.getAppFn.constName?)
+    if args.size == 6 then
+      if [``HAdd.hAdd, ``HSub.hSub, ``HMul.hMul].contains c && (type.map wrapping.contains).getD false then
+        push "wrapping-arithmetic" s!"arithmetic on `{← ppExpr args[0]!}` wraps around when a result is too large, or below 0"
+      if c == ``HSub.hSub && (type.map truncated.contains).getD false &&
+          !(← assured chal budget (mkAppM ``LE.le #[args[5]!, args[4]!])) then
+        let shown ← if type == some ``Nat then pure "ℕ" else do pure s!"`{← ppExpr args[0]!}`"
+        push "nat-subtraction" s!"subtraction on {shown} stops at 0, so 2 - 5 = 0"
+      if c == ``HDiv.hDiv then
+        if type == some ``Nat || type == some ``Int then
+          push "integer-division" "division on ℕ and ℤ rounds, so 7 / 2 = 3"
+        if (← hasZero args[0]!) && !(← nonzero args[0]! args[5]!) then divideByZero
+      if c == ``HMod.hMod && (← hasZero args[0]!) && !(← nonzero args[0]! args[5]!) then
+        push "division-by-zero" "x % 0 is defined as x, so check the divisor is assumed nonzero"
+      if c == ``HPow.hPow && type == some `Real && args[1]!.isConstOf `Real &&
+          !(← assured chal budget do mkAppM ``LE.le #[← zeroOf args[0]!, args[4]!]) then
+        push "junk-value" "`x ^ y` with a real exponent has no usual meaning when x is negative"
+    if c == ``Inv.inv && args.size == 3 then
+      if (← hasZero args[0]!) && !(← nonzero args[0]! args[2]!) then divideByZero
+    if c == ``Nat.sub || c == ``Nat.pred then push "nat-subtraction" "subtraction on ℕ stops at 0, so 2 - 5 = 0"
     if let some (_, msg) := totalised.find? (·.1 == c) then
-      out := out.push ("junk-value", msg)
+      let fine ← match c, args with
+        | `Real.sqrt, #[x] => assured chal budget do mkAppM ``LE.le #[← zeroOf (.const `Real []), x]
+        | `Real.log, #[x] => assured chal budget do mkAppM ``LT.lt #[← zeroOf (.const `Real []), x]
+        -- This visits the function in `Real.sqrt x` on its own too. Only count it if it is passed around without an argument.
+        | `Real.sqrt, #[] | `Real.log, #[] => pure !(e.find? fun
+            | .app _ a => a.isConstOf c
+            | .lam _ _ b _ | .letE _ _ b _ _ => b.isConstOf c
+            | _ => false).isSome
+        | _, _ => pure false
+      unless fine do push "junk-value" msg
     -- `∃ x, P x → Q x` is nearly always meant to be `∃ x, P x ∧ Q x`
-    if c == ``Exists && args.size == 2 then
-      if let .lam _ _ (.forallE _ _ b _) _ := args[1]! then
-        if !b.hasLooseBVar 0 then
-          out := out.push ("exists-implies", "`∃ x, P x → Q x` holds as soon as some x fails P; `∃ x, P x ∧ Q x` is usually meant")
-  let mut uniq : Array (String × String) := #[]
-  for t in out do unless uniq.contains t do uniq := uniq.push t
-  return uniq
-where
-  collectApps (e : Expr) (acc : Array Expr) : Array Expr :=
-    match e with
-    | .app f a => collectApps a (collectApps f (acc.push e))
-    | .lam _ t b _ | .forallE _ t b _ => collectApps b (collectApps t acc)
-    | .letE _ t v b _ => collectApps b (collectApps v (collectApps t acc))
-    | .mdata _ b => collectApps b acc
-    | .proj _ _ b => collectApps b acc
-    | _ => acc
+    if (c == ``Exists || c == `ExistsUnique) && args.size == 2 then
+      if let .lam _ _ (.forallE _ p q _) _ := args[1]! then
+        if p.hasLooseBVar 0 && !q.hasLooseBVar 0 then
+          push "exists-implies" "`∃ x, P x → Q x` holds as soon as some x fails P; `∃ x, P x ∧ Q x` is usually meant"
+  found.get
 
 /-! ### The report -/
 
@@ -429,6 +617,9 @@ def vet (chal thm : Name) (budget : Nat) : MetaM Json := do
           if isLocal env chal n then
             needs := true
             constrained := true
+        -- `x : Fin 0` is as good as a contradiction
+        if !constrained && !xt.isSort && (← observing? do synthInstance (← mkAppM ``Nonempty #[xt])).isNone then
+          constrained := true
         let mut used := concl.containsFVar x.fvarId!
         for y in xs[i+1:] do
           if (← inferType y).containsFVar x.fvarId! then used := true
@@ -450,16 +641,15 @@ def vet (chal thm : Name) (budget : Nat) : MetaM Json := do
   let mut hypDetail := ""
   unless broken do
     if constrained && !conclFalse then
-      if let some (tac, _) ← tryProve chal vacuity budget then
+      let direct ← tryProve chal vacuity budget
+      let found ← if direct.isSome then pure direct else tryProve chal vacuity budget #["omega", "grind"] addSmallCases
+      if let some (tac, _) := found then
         hypStatus := "contradictory"
         fs := fs.push { code := "vacuous", severity := "blocker", message := "the hypotheses contradict each other, so the statement holds for no interesting reason", detail := s!"`{tac}` derives False from the hypotheses alone" }
     if hypStatus != "contradictory" then
-      let (_, s) ← (tryCatchRuntimeEx (limited budget (do
-          let r ← withLocalDeclD `h goal fun h => do
-            let (_, s) ← (search goal h #[] 3000).run {}
-            let c ← s.counter.mapM fun (v, pf) => do return (v, ← mkLambdaFVars #[h] pf)
-            return { s with counter := c }
-          return ((), r))) (fun _ => return ((), {})))
+      -- A statement for all universes is false if it is false in the lowest one.
+      let goal := goal.instantiateLevelParams ci.levelParams (ci.levelParams.map fun _ => .zero)
+      let s ← searchAll chal budget goal
       let mut refuted := false
       if let some (vals, pf) := s.counter then
         if ← certified (mkNot goal) pf then
@@ -539,10 +729,10 @@ def vet (chal thm : Name) (budget : Nat) : MetaM Json := do
     fs := fs.push { code := "custom-notation", severity := "warning", message := "the file defines its own notation, so review the raw form of the statement" }
 
   -- 5. Reading traps, in the statement and in the definitions behind it
-  let mut traps := (readingTraps ty).map (·, "the statement")
+  let mut traps := (← readingTraps chal budget ty).map (·, "the statement")
   for n in closure do
     if let some (.defnInfo v) := env.find? n then
-      if isUserFacing n then traps := traps ++ (readingTraps v.value).map (·, s!"`{n}`")
+      if isUserFacing n then traps := traps ++ (← readingTraps chal budget v.value).map (·, s!"`{n}`")
   for ((code, msg), place) in traps do
     fs := fs.push { code, severity := "warning", message := msg, detail := s!"appears in {place}" }
 

@@ -12,8 +12,8 @@ import traceback
 from pathlib import Path
 
 from . import __version__, lean, signing
-from .bounty import (SCHEMA, content_problems, count, is_hard_blocker, is_signed, load, problems, save, signed_text,
-                     terms)
+from .bounty import (SCHEMA, alone, content_problems, count, is_hard_blocker, is_signed, load, person, problems, save,
+                     signed_text, terms)
 
 MARK = {"blocker": "✗", "warning": "!", "info": "·"}
 
@@ -79,8 +79,12 @@ def parse_accept(items) -> dict:
     return out
 
 
+def read(path) -> str:
+    return Path(path).read_text(encoding="utf-8-sig")  # some editors on Windows put a mark at the start
+
+
 def cmd_vet(a) -> int:
-    r = lean.vet(Path(a.file).read_text(encoding="utf-8"), a.theorem, a.project, a.budget, a.timeout)
+    r = lean.vet(read(a.file), a.theorem, a.project, a.budget, a.timeout)
     warn_if_open(r)
     if a.json:
         print(json.dumps(r, indent=2, ensure_ascii=False))
@@ -89,12 +93,16 @@ def cmd_vet(a) -> int:
     return 1 if any(f["severity"] == "blocker" for f in r["findings"]) else 0
 
 
-def cmd_lock(a) -> int:
+def refuse_to_replace(a):
     if Path(a.output).exists() and not a.force:
         raise lean.LeanError(f"{a.output} already exists. Replacing it would discard its reviews; use --force to do that")
+
+
+def cmd_lock(a) -> int:
+    refuse_to_replace(a)
     accepted = parse_accept(a.accept)
     axioms = lean.check_axioms(a.axiom or lean.STANDARD_AXIOMS)
-    source = Path(a.file).read_text(encoding="utf-8")
+    source = read(a.file)
     r = lean.vet(source, a.theorem, a.project, a.budget, a.timeout, dependencies_only=True)
     warn_if_open(r)
     lean.check_packages(r["environment"]["packages"])
@@ -130,7 +138,9 @@ def cmd_lock(a) -> int:
         for p in open_items:
             say(f"  - {p}")
         return 1
-    save(a.output, bounty)
+    with alone(a.output):
+        refuse_to_replace(a)  # again, because vetting takes a while
+        save(a.output, bounty)
     say(f"Locked {bounty['id']} in {a.output}. It needs {count(a.reviews, 'approving review')} before it goes live.")
     say(f"  terms {terms(bounty)}")
     show_axioms(bounty)
@@ -138,19 +148,23 @@ def cmd_lock(a) -> int:
 
 
 def cmd_review(a) -> int:
-    b = load(a.bounty)
     if len(a.reads_as.split()) < 5:
         raise lean.LeanError("--reads-as should restate the Lean statement in your own words")
-    if not a.by.strip():
+    if not person(a.by):
         raise lean.LeanError("--by should name the reviewer")
+    b = load(a.bounty)
     review = {
         "by": a.by, "date": dt.date.today().isoformat(), "fingerprint": b["fingerprint"], "terms": terms(b),
         "verdict": "reject" if a.reject else "approve", "reads_as": a.reads_as,
     }
-    if a.sign:
+    if a.sign:  # this may ask for a passphrase, so do it before keeping others out
         review["signature"] = signing.sign(signed_text(review), a.sign)
-    b["reviews"].append(review)
-    save(a.bounty, b)
+    with alone(a.bounty):
+        b = load(a.bounty)
+        if terms(b) != review["terms"]:
+            raise lean.LeanError("the bounty changed while you were reviewing it, so look at it again")
+        b["reviews"].append(review)
+        save(a.bounty, b)
     return cmd_status(a)
 
 
@@ -196,7 +210,7 @@ def cmd_check(a) -> int:
                  if is_hard_blocker(f) or (f["code"] == "runs-code" and "runs-code" not in b["accepted"])]
         if found and not a.even_if_not_ready:
             raise lean.LeanError("this bounty does not pass vetting, so nothing can be paid on it: " + "; ".join(found))
-    solution = Path(a.solution).read_text(encoding="utf-8")
+    solution = read(a.solution)
     r = lean.compare(b, solution, a.project, a.paranoid, a.inadvisably_no_sandbox, a.timeout)
     r["bounty"], r["fingerprint"], r["terms"] = b["id"], b["fingerprint"], terms(b)
     r["reviews_signed"] = bool(a.signers)
@@ -293,9 +307,9 @@ def build_parser() -> argparse.ArgumentParser:
     signed_only(q)
     q.add_argument("--json", action="store_true")
     q.add_argument("--paranoid", action="store_true", help="also run the independent kernels bundled with Lean")
-    q.add_argument("--even-if-not-ready", action="store_true")
+    q.add_argument("--even-if-not-ready", action="store_true", help="judge anyway, for a trial run (never for a payout)")
     q.add_argument("--trust-lock", action="store_true", help="skip vetting the locked statement again")
-    q.add_argument("--inadvisably-no-sandbox", action="store_true")
+    q.add_argument("--inadvisably-no-sandbox", action="store_true", help="let the submission's code run with your permissions")
     q.set_defaults(fn=cmd_check)
     return p
 
