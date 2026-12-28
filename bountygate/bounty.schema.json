@@ -18,6 +18,16 @@
     "theorem": { "type": "string", "description": "Full name of the theorem to prove" },
     "statement": { "type": "string", "description": "The statement as Lean prints it" },
     "statement_raw": { "type": "string", "description": "The same statement with notation switched off" },
+    "informal": { "type": "string", "minLength": 1, "description": "The problem in ordinary words, which the Lean is meant to state" },
+    "examples": {
+      "type": "array",
+      "description": "What the author says about the definitions, in theorems called <theorem>.example..., and whether that holds",
+      "items": {
+        "type": "object",
+        "required": ["name", "statement", "status"],
+        "properties": { "name": { "type": "string" }, "statement": { "type": "string" }, "status": { "enum": ["holds", "fails", "unknown"] } }
+      }
+    },
     "fingerprint": {
       "type": "string", "pattern": "^sha256:[0-9a-f]{64}$",
       "description": "Hash of the elaborated statement and of every definition from the file that it depends on. Unchanged by formatting, comments, the theorem's name, or the names of bound variables."

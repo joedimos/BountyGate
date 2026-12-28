@@ -8,11 +8,12 @@ import datetime as dt
 import hashlib
 import json
 import math
+import re
 import sys
 import traceback
 from pathlib import Path
 
-from . import __version__, batch, lean, limits, signing
+from . import __version__, batch, lean, limits, opinion, signing
 from .bounty import (
     SCHEMA,
     alone,
@@ -92,6 +93,14 @@ def parse_accept(items) -> dict:
     return out
 
 
+def text_or_file(text: str) -> str:
+    """The text itself, or what is in FILE for @FILE."""
+    text = (read(text[1:]) if text.startswith("@") else text).strip()
+    if not text:
+        raise lean.LeanError("the problem in words is empty")
+    return text
+
+
 def read(path) -> str:
     return Path(path).read_text(encoding="utf-8-sig")  # some editors on Windows put a mark at the start
 
@@ -112,6 +121,42 @@ def cmd_vet(a) -> int:
     else:
         show_report(r)
     return 1 if any(f["severity"] == "blocker" for f in r["findings"]) else 0
+
+
+def cmd_opinion(a) -> int:
+    if a.file.endswith(".json"):
+        if a.theorem:
+            raise lean.LeanError("a bounty file has only one theorem, so do not name one")
+        b = load(a.file)
+        source, theorem, informal = b["source"], b["theorem"], b.get("informal")
+    else:
+        source, theorem, informal = read(a.file), a.theorem, None
+        if not theorem:
+            found = re.findall(r"^\s*(?:@\[[^\]]*\]\s*)?theorem\s+([^\s:({\[]+)", opinion.without_comments(source), re.M)
+            found = [n for n in found if not re.search(r"\.(witness|example\w*)$", n)]
+            if len(found) != 1:
+                raise lean.LeanError("name the theorem to ask about" + (", one of: " + ", ".join(found) if found else ""))
+            theorem = found[0]
+    if a.informal:
+        informal = text_or_file(a.informal)
+    r = opinion.opinion(source, theorem, informal, a.model)
+    if a.json:
+        print(json.dumps(r, indent=2, ensure_ascii=False))
+    else:
+        say(f"{r['model']} read only the Lean, and says that {theorem} states:\n")
+        say("  " + r["reads_as"].strip())
+        for s in r["surprises"]:
+            say(f"\n  ! {s}")
+        for d in r["differences"]:
+            say(f"\n  ✗ in words: {d['problem']}")
+            say(f"    in Lean:  {d['lean']}")
+            say(f"    {d['why_it_matters']}")
+        say("\n" + {"same": "It found no difference from the problem in words.",
+                    "different": "It thinks that this DIFFERS from the problem in words.",
+                    "unclear": "It cannot tell whether this is the problem in words.",
+                    None: "There is no problem in words to compare this with. Add one with --informal."}[r["verdict"]])
+        say("This is a model's opinion, which can be wrong both ways. It is not a review.")
+    return 1 if r["verdict"] in ("different", "unclear") else 0
 
 
 def cmd_batch(a) -> int:
@@ -150,6 +195,7 @@ def refuse_to_replace(a):
 def cmd_lock(a) -> int:
     refuse_to_replace(a)
     accepted = parse_accept(a.accept)
+    informal = {"informal": text_or_file(a.informal)} if a.informal else {}
     axioms = lean.check_axioms(a.axiom or lean.STANDARD_AXIOMS)
     source = read(a.file)
     r = lean.vet(source, a.theorem, a.project, a.budget, a.timeout, dependencies_only=True, memory=memory_limit(a))
@@ -165,6 +211,7 @@ def cmd_lock(a) -> int:
         "title": a.title,
         "created": dt.date.today().isoformat(),
         "reward": {"amount": a.reward, "currency": a.currency} if a.reward is not None else None,
+        **informal,
         "theorem": r["theorem"],
         "statement": r["statement"],
         "statement_raw": r["statement_raw"],
@@ -174,6 +221,7 @@ def cmd_lock(a) -> int:
         "environment": r["environment"],
         "permitted_axioms": axioms,
         "definitions": r["definitions"],
+        "examples": r.get("examples", []),
         "vet": {"tool": f"bountygate {__version__}", "budget": a.budget, "sandboxed": r["sandboxed"],
                 "hypotheses": r["hypotheses"], "findings": r["findings"]},
         "accepted": accepted,
@@ -226,6 +274,12 @@ def cmd_status(a) -> int:
         return 1 if todo else 0
     say(f"{b['id']}  {b.get('title') or b['theorem']}")
     say(f"  terms {terms(b)}")
+    if "informal" in b:
+        say(f"  in words: {b['informal']}")
+    if b.get("statement"):
+        say(f"  in Lean:  {b['statement']}")
+    for e in b.get("examples", []):
+        say(f"  example: {e['statement']}" + ("" if e["status"] == "holds" else f" ({e['status']})"))
     show_axioms(b)
     for code, reason in b["accepted"].items():
         say(f"  ! accepted {code}: \"{reason}\"")
@@ -326,12 +380,21 @@ def build_parser() -> argparse.ArgumentParser:
         else:
             q.add_argument("-o", "--output", default="bounty.json")
             q.add_argument("--title", default="")
+            q.add_argument("--informal", metavar="TEXT", help="the problem in ordinary words, or @FILE to read them from a file")
             q.add_argument("--reward", type=amount)
             q.add_argument("--currency", default="USD")
             q.add_argument("--reviews", type=not_negative, default=2, help="approving reviews needed (default 2)")
             q.add_argument("--accept", action="append", metavar="CODE=REASON")
             q.add_argument("--axiom", action="append", help="allowed axiom, instead of the standard three (repeat)")
             q.add_argument("--force", action="store_true", help="replace an existing bounty file and its reviews")
+
+    q = sub.add_parser("opinion", help="ask a language model what a statement says (sends the file to Anthropic's API)")
+    q.add_argument("file", help="a Lean file or a bounty file")
+    q.add_argument("theorem", nargs="?")
+    q.add_argument("--informal", metavar="TEXT", help="the problem in ordinary words, or @FILE, to compare with")
+    q.add_argument("--model", help=f"the model to ask (default: the environment variable {opinion.MODEL})")
+    q.add_argument("--json", action="store_true")
+    q.set_defaults(fn=cmd_opinion)
 
     q = sub.add_parser("batch", help="vet every theorem in many files or folders whose proof is `sorry`")
     q.add_argument("--proved", action="store_true", help="also vet the theorems that are proved")

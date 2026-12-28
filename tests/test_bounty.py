@@ -368,6 +368,25 @@ class Commands(unittest.TestCase):
         return mock.patch.object(lean, "compare", return_value={
             "accepted": accepted, "sandboxed": True, "kernels": ["Lean default"], "reasons": reasons, **changes})
 
+    def test_the_problem_in_words(self):
+        source = self.dir / "p.lean"
+        source.write_text("theorem t : 1 = 2 := by sorry")
+        words = self.dir / "words.txt"
+        words.write_text("One equals two.\n")
+        shown = {}
+        for i, text in enumerate(("One equals two.", f"@{words}")):
+            out = self.dir / f"w{i}.json"
+            with mock.patch.object(lean, "vet", return_value=report()):
+                self.assertEqual(run("lock", source, "-o", out, "--informal", text)[0], 0)
+            b = bounty.load(out)
+            self.assertEqual(b["informal"], "One equals two.")
+            shown[i] = bounty.terms(b)
+            self.assertIn("in words: One equals two.", run("status", out)[1])
+            self.assertNotEqual(bounty.terms({**b, "informal": "One equals three."}), shown[i])
+        self.assertEqual(shown[0], shown[1])
+        with mock.patch.object(lean, "vet", return_value=report()):
+            self.assertEqual(run("lock", source, "-o", self.dir / "x.json", "--informal", " ")[0], 2)
+
     def test_vet(self):
         for findings, status, verdict in (
             ((), 0, "CLEAN"), ((("no-witness", "warning"), ("no-witness", "warning")), 0, "NEEDS ANSWERS: 1 warning"),

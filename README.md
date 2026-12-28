@@ -142,9 +142,31 @@ theorem goldbach.example3 : ¬ IsPrime 1 := by sorry
 
 `vet` settles them by itself if it can. Here it reports `wrong-example` for the last one, because this definition calls 1 a prime. If it cannot tell, replace the `sorry` with a proof. The examples become part of the bounty file.
 
+## Checking the meaning
+
+`vet` can say that a statement is false, but not that it is another statement than the one you had in mind. Three things help with that: the examples above, the problem in ordinary words, and a second opinion.
+
+Store the problem in ordinary words when you lock it, so that reviewers can compare. The words become part of what they approve:
+
+```
+bountygate lock problem.lean --informal "The product of two sums of two squares is a sum of two squares"
+bountygate lock problem.lean --informal @problem.txt
+```
+
+`opinion` asks a language model. The model first gets only the Lean, without comments and without the name of the theorem, and says what it states. Only then does it see the problem in words, and looks for differences:
+
+```
+pip install 'bountygate[opinion]'
+ant auth login   # or set ANTHROPIC_API_KEY, ant CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart
+bountygate opinion bounty.json --model MODEL
+bountygate opinion problem.lean --informal @problem.txt --model MODEL
+```
+
+This sends the statement to Anthropic's API, which costs a little money each time, and nothing else in this tool does. Without `--model`, it lists the models that you can choose from. The exit code is 1 if the model sees a difference or cannot tell. **An opinion never counts as a review.** A model can be wrong both ways, and the text of a problem can be written to mislead it.
+
 ## The bounty file
 
-`bounty.json` is self-contained: source, Lean and dependency versions, findings, accepted warnings, reviews and allowed axioms. The format is described in [`bounty.schema.json`](bountygate/bounty.schema.json).
+`bounty.json` is self-contained: source, the problem in words, examples, Lean and dependency versions, findings, accepted warnings, reviews and allowed axioms. The format is described in [`bounty.schema.json`](bountygate/bounty.schema.json).
 
 Its `fingerprint` is a hash of what the statement means to Lean, including the definitions it relies on. Reformatting, or renaming the theorem or a bound variable, leaves it unchanged. Changing a definition or renaming a universe variable does not. That makes it usable for spotting duplicate bounties and for linking reuse of the same statement across projects.
 

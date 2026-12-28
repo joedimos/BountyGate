@@ -18,6 +18,11 @@ To measure this, 34 new statements were written after the engine was finished an
 - Division that comes out even, as in `if n % 2 = 0 then n / 2 else ...`, no longer gets a warning.
 - Tactics run side by side, and a file is scanned while it compiles.
 
+### Meaning
+
+- `lock --informal` stores the problem in ordinary words in the bounty file. `status` shows it next to the Lean and the examples.
+- New command `opinion` asks a language model what the Lean says, and whether that is the problem in words. It is optional, needs an extra package and an API account, and never counts as a review.
+
 ### Limits
 
 - `--memory` stops Lean when it and everything it started use more than that many GB, by default 80% of the machine. This needs Linux.
